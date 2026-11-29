@@ -54,6 +54,15 @@ ANALYZE_TIMEOUT = int(os.getenv("ANALYZE_TIMEOUT", "7200"))  # detik; pipeline P
 # (termasuk .story-script.md, WAJIB per SOP lama -- lihat memori
 # feedback_ir_to_vn_story_script) TANPA langkah manual lagi.
 IR_TO_VN    = os.path.expanduser("~/viral-pipeline/ir_to_vn.py")   # jalan LOKAL di akses-vps
+# (2026-11-29, permintaan user) sekalian hasilkan <job>.remotion-props.json
+# tiap job analyzed -- dulu CUMA dibuat manual per permintaan (lihat plan
+# nifty-launching-hamming.md v2), jadi job-1/job-2 nyata kehilangan file ini
+# padahal analisa sukses. Taruh FLAT di outdir yg sama (bukan subfolder
+# remotion/ -- itu punya remotion_api.py sendiri utk audit-trail submission),
+# supaya ikut APA ADANYA ke raw-template/ (Gdrive maydualapan + RN7 via
+# rn7-template-sync.sh) bareng vn-blueprint.json/cutlist.txt/dll -- user review
+# & edit manual dulu di sana, baru tempel ke input_remotion.html.
+IR_TO_REMOTION = os.path.expanduser("~/viral-pipeline/ir_to_remotion.py")
 REPRO_DIR   = os.path.expanduser("~/viral-pipeline/reproductions")  # <dir>/job-<id>/job-<id>.*
 # (2026-08-29) Jalur C permintaan user: sekalian sumber-kan footage stok
 # MENTAH (Pexels+Pixabay, per babak) & kirim ke Gdrive raw -- bahan siap
@@ -295,6 +304,26 @@ def build_reproduction(job, analysis):
         return None
     log(f"  reproduksi VN (story-script + blueprint) tersimpan: {outdir}/")
     return outdir
+
+def build_remotion_props(job, outdir):
+    """(2026-11-29) Sibling build_reproduction() -- panggil ir_to_remotion.py
+    LOKAL supaya tiap job SEKALIAN hasilkan job-<id>.remotion-props.json di
+    outdir yg sama (flat, bareng vn-blueprint.json dkk), SEBELUM
+    push_reproduction_template() menyalin outdir ke raw-template/. Best-effort
+    PENUH sama pola build_reproduction(): job sudah 'analyzed', ir_to_remotion.py
+    gagal (mis. IR versi lama) TAK BOLEH menggagalkan job, cuma log & job
+    kehilangan bonus props kali ini."""
+    jid = job["id"]
+    base = os.path.join(outdir, f"job-{jid}")
+    if not os.path.isfile(base + ".ir.json"):
+        log(f"  (build_remotion_props: {base}.ir.json tak ada, dilewati)")
+        return
+    r = sh_safe(["python3", IR_TO_REMOTION, base + ".ir.json", "--out", base], timeout=60)
+    if r.returncode != 0:
+        log(f"  (ir_to_remotion.py gagal utk job {jid}, dilewati):",
+            (r.stderr or r.stdout or "").strip()[:250])
+        return
+    log(f"  remotion-props tersimpan: {base}.remotion-props.json")
 
 _CAT_LABEL = {"viral_video": "Viral", "menuju_viral_video": "Menuju Viral"}
 
@@ -547,6 +576,7 @@ def main():
             if outdir:
                 write_title_md(job, outdir)                      # best-effort, tak pernah gagalkan job
                 fetch_and_push_footage(job, outdir)              # best-effort, tak pernah gagalkan job
+                build_remotion_props(job, outdir)                # best-effort, SEBELUM push di bawah
                 push_reproduction_template(job, outdir)          # best-effort, tak pernah gagalkan job
             split_and_push_raw(job, relpath, title)              # best-effort, tak pernah gagalkan job
             cleanup(job["id"])
