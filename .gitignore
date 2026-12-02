@@ -66,6 +66,15 @@ fb-page-editor/screenshots/
 fb-page-editor/values.json
 fb-page-editor/values_*.json
 fb-page-editor/tiktok_discover_snapshot_modal.json
+# backup/.venv-hf: venv Python (binary, regenerable via pip) dipakai
+# rn7-template-hf-backup.sh -- bukan kode.
+backup/.venv-hf/
+# backup/remotion-gha-test: repo git TERPISAH (remote sendiri, sudah live
+# terpush) -- biarkan independen, jangan di-gitlink ke sini.
+backup/remotion-gha-test/
+# nginx/dashboards/ig-media/vn-export-test.mp4: artefak uji coba (20MB),
+# bukan source.
+nginx/dashboards/ig-media/vn-export-test.mp4
 
 # Go
 *.exe

@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Input TikTok — Yuni Sahabat Nutrilite</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --border:#2a2f3a; --text:#e6e8eb; --muted:#9aa3af;
+          --accent:#4f8cff; --ok:#3ecf8e; --err:#ff5d5d; --warn:#e8a33d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:640px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
+  nav.platforms { display:flex; gap:10px; margin-bottom:16px; font-size:13px; }
+  nav.platforms a { color:var(--muted); text-decoration:none; padding:4px 10px; border:1px solid var(--border); border-radius:999px; }
+  nav.platforms a.active { color:#fff; background:var(--accent); border-color:var(--accent); }
+  label { display:block; font-size:13px; color:var(--muted); margin:16px 0 6px; }
+  input[type=text], input[type=password], textarea, select {
+    width:100%; padding:10px 12px; background:var(--card); border:1px solid var(--border);
+    border-radius:8px; color:var(--text); font-size:15px; font-family:inherit;
+  }
+  input[type=file] { width:100%; padding:10px 0; color:var(--muted); }
+  textarea { resize:vertical; min-height:90px; }
+  .field { border:1px solid var(--border); border-radius:10px; padding:4px 14px 14px; margin-top:16px; background:rgba(255,255,255,.015); }
+  .field .current { font-size:12px; color:var(--muted); margin-top:4px; }
+  .rowbtns { display:flex; gap:10px; margin-top:10px; }
+  button { padding:10px 14px; border:none; border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; }
+  button.ghost { background:transparent; border:1px solid var(--border); color:var(--text); }
+  button.danger { background:var(--err); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  button.full { width:100%; margin-top:22px; }
+  #msg { margin-top:14px; font-size:14px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; }
+  #msg.ok { display:block; background:rgba(62,207,142,.12); color:var(--ok); border:1px solid rgba(62,207,142,.3); }
+  #msg.err { display:block; background:rgba(255,93,93,.12); color:var(--err); border:1px solid rgba(255,93,93,.3); }
+  .shots { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .shots img { max-width:100%; border:1px solid var(--border); border-radius:6px; }
+  details { margin-top:28px; color:var(--muted); font-size:13px; }
+  a { color:var(--accent); }
+  .banner { background:rgba(232,163,61,.1); border:1px solid rgba(232,163,61,.3); color:var(--warn);
+    border-radius:8px; padding:10px 12px; font-size:13px; margin-bottom:18px; }
+  .skeleton { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="platforms">
+    <a href="/inputfb.html">Facebook</a>
+    <a href="/inputig.html">Instagram</a>
+    <a href="/inputyt.html">YouTube</a>
+    <a href="/inputtiktok.html" class="active">TikTok</a>
+  </nav>
+  <h1>Input Bio TikTok — @yuninutrilitesaha (Yuni Sahabat Nutrilite)</h1>
+  <p class="sub">Isi di sini, lalu <b>Simpan</b> (masuk <code>values_tiktok.json</code>) dulu sebelum mengeksekusi apa pun.
+    <b>Preview</b> buka modal "Edit profil" sungguhan di gui61-live dan ambil screenshot, tapi TIDAK menyimpan apa pun.
+    <b>Mulai (tulis beneran)</b> baru benar-benar menyimpan ke TikTok — akan minta konfirmasi dulu.</p>
+
+  <div class="banner">⚠️ Limit bio TikTok cuma <b>80 karakter</b> (bukan 150 seperti IG) — cek counter di screenshot Preview. Akun ini juga <b>belum punya field link/website</b> di modal edit profil (akun Personal 0-follower) — link UTM blog BELUM bisa dipasang sampai akun diganti ke Bisnis/Kreator.</div>
+
+  <details id="tokenBox" open>
+    <summary>Token akses</summary>
+    <label for="token">Bearer token (disimpan di browser ini saja)</label>
+    <input type="password" id="token" placeholder="tempel token di sini">
+    <div class="rowbtns">
+      <button class="primary" id="tokenBtn">Gunakan token &amp; muat kolom</button>
+    </div>
+  </details>
+
+  <div id="fields" class="skeleton">Tempel token di atas lalu klik "Gunakan token".</div>
+
+  <button class="full primary" id="saveBtn" disabled>Simpan semua ke values_tiktok.json</button>
+  <div id="msg"></div>
+</div>
+
+<script>
+(function () {
+  var TOKEN_KEY = "fb_dashboard_token";
+  var API = "/api/tiktok-editor";
+  var tokenEl = document.getElementById("token");
+  var fieldsEl = document.getElementById("fields");
+  var saveBtn = document.getElementById("saveBtn");
+  var msg = document.getElementById("msg");
+  try { tokenEl.value = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+
+  function showMsg(text, ok) {
+    msg.textContent = text;
+    msg.className = ok ? "ok" : "err";
+    msg.style.display = "block";
+  }
+
+  function authHeaders() {
+    var t = tokenEl.value.trim();
+    try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+    return { "Authorization": "Bearer " + t, "Content-Type": "application/json" };
+  }
+
+  function fieldInputId(key) { return "f_" + key; }
+
+  function renderFields(fields) {
+    fieldsEl.className = "";
+    fieldsEl.innerHTML = "";
+    fields.forEach(function (f) {
+      var box = document.createElement("div");
+      box.className = "field";
+      var label = document.createElement("label");
+      label.textContent = f.label;
+      box.appendChild(label);
+
+      var input;
+      if (f.type === "textarea") {
+        input = document.createElement("textarea");
+        input.value = f.current || "";
+      } else if (f.type === "file") {
+        input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+      } else {
+        input = document.createElement("input");
+        input.type = "text";
+        input.value = f.current || "";
+      }
+      input.id = fieldInputId(f.key);
+      input.dataset.key = f.key;
+      input.dataset.type = f.type;
+      box.appendChild(input);
+
+      if (f.type === "file" && f.current) {
+        var cur = document.createElement("div");
+        cur.className = "current";
+        cur.textContent = "Tersimpan sekarang: " + f.current;
+        box.appendChild(cur);
+      }
+
+      var row = document.createElement("div");
+      row.className = "rowbtns";
+      var previewBtn = document.createElement("button");
+      previewBtn.className = "ghost";
+      previewBtn.textContent = "Preview (dry-run)";
+      previewBtn.addEventListener("click", function () { runPreview(f.key, previewBtn); });
+      row.appendChild(previewBtn);
+
+      var liveBtn = document.createElement("button");
+      liveBtn.className = "danger";
+      liveBtn.textContent = "Mulai (tulis beneran)";
+      liveBtn.addEventListener("click", function () { runLive(f, liveBtn, input); });
+      row.appendChild(liveBtn);
+
+      box.appendChild(row);
+
+      var shotsDiv = document.createElement("div");
+      shotsDiv.className = "shots";
+      shotsDiv.id = "shots_" + f.key;
+      box.appendChild(shotsDiv);
+
+      fieldsEl.appendChild(box);
+    });
+    saveBtn.disabled = false;
+  }
+
+  function readFieldsAsPayload(cb) {
+    var inputs = fieldsEl.querySelectorAll("[data-key]");
+    var payload = {};
+    var pending = 0, done = false;
+    function finish() { if (!done && pending === 0) { done = true; cb(payload); } }
+    inputs.forEach(function (el) {
+      var key = el.dataset.key;
+      if (el.dataset.type === "file") {
+        if (el.files && el.files[0]) {
+          pending++;
+          var reader = new FileReader();
+          reader.onload = function () {
+            payload[key + "_b64"] = reader.result.split(",")[1];
+            payload[key + "_filename"] = el.files[0].name;
+            pending--; finish();
+          };
+          reader.readAsDataURL(el.files[0]);
+        }
+      } else {
+        payload[key] = el.value;
+      }
+    });
+    finish();
+  }
+
+  function loadSchema() {
+    var tokenBtn = document.getElementById("tokenBtn");
+    tokenBtn.disabled = true; tokenBtn.textContent = "Memuat...";
+    fetch(API + "/schema", { headers: authHeaders() })
+      .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        tokenBtn.disabled = false; tokenBtn.textContent = "Gunakan token & muat kolom";
+        if (res.status === 401) {
+          fieldsEl.innerHTML = "";
+          fieldsEl.className = "skeleton";
+          fieldsEl.textContent = "Token salah/belum diisi.";
+          showMsg("Token salah/belum diisi.", false);
+          return;
+        }
+        if (!res.body.ok) { showMsg(res.body.error || "Gagal memuat skema.", false); return; }
+        renderFields(res.body.fields);
+        document.getElementById("tokenBox").removeAttribute("open");
+        msg.style.display = "none";
+      })
+      .catch(function (e) {
+        tokenBtn.disabled = false; tokenBtn.textContent = "Gunakan token & muat kolom";
+        showMsg("Gagal kontak server: " + e, false);
+      });
+  }
+  document.getElementById("tokenBtn").addEventListener("click", loadSchema);
+  tokenEl.addEventListener("keydown", function (ev) { if (ev.key === "Enter") loadSchema(); });
+
+  function runPreview(key, btn) {
+    btn.disabled = true; btn.textContent = "Membuka editor...";
+    fetch(API + "/dry-run", {
+      method: "POST", headers: authHeaders(), body: JSON.stringify({ field: key }),
+    }).then(function (r) { return r.json(); })
+      .then(function (res) {
+        btn.disabled = false; btn.textContent = "Preview (dry-run)";
+        var shotsDiv = document.getElementById("shots_" + key);
+        shotsDiv.innerHTML = "";
+        (res.screenshots || []).forEach(function (s) {
+          var img = document.createElement("img");
+          img.src = "data:image/png;base64," + s.b64;
+          shotsDiv.appendChild(img);
+        });
+        if (!res.ok) showMsg("Preview '" + key + "' ada masalah:\n" + (res.log || ""), false);
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = "Preview (dry-run)";
+        showMsg("Gagal kontak server: " + e, false);
+      });
+  }
+
+  function runLive(f, btn, input) {
+    var key = f.key;
+    var preview;
+    if (f.type === "file") {
+      preview = (input.files && input.files[0]) ? input.files[0].name : (f.current || "(tidak ada file dipilih, pakai yang tersimpan di values_tiktok.json)");
+    } else {
+      preview = input.value || "(kosong)";
+    }
+    var ok = window.confirm(
+      "TULIS BENERAN ke TikTok sekarang?\n\n" +
+      "Kolom: " + f.label + "\n" +
+      "Isi: " + preview + "\n\n" +
+      "Pastikan sudah Simpan dulu (tombol biru di bawah) kalau tadi baru ganti isi -- " +
+      "tombol ini mengeksekusi apa yang SUDAH TERSIMPAN di values_tiktok.json, bukan apa yang sedang diketik."
+    );
+    if (!ok) return;
+
+    btn.disabled = true; btn.textContent = "Menjalankan...";
+    fetch(API + "/run", {
+      method: "POST", headers: authHeaders(), body: JSON.stringify({ field: key }),
+    }).then(function (r) { return r.json(); })
+      .then(function (res) {
+        btn.disabled = false; btn.textContent = "Mulai (tulis beneran)";
+        var shotsDiv = document.getElementById("shots_" + key);
+        shotsDiv.innerHTML = "";
+        (res.screenshots || []).forEach(function (s) {
+          var img = document.createElement("img");
+          img.src = "data:image/png;base64," + s.b64;
+          shotsDiv.appendChild(img);
+        });
+        if (res.ok) showMsg("'" + f.label + "' TERSIMPAN ke TikTok.", true);
+        else showMsg("Eksekusi '" + f.label + "' gagal:\n" + (res.log || res.error || ""), false);
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = "Mulai (tulis beneran)";
+        showMsg("Gagal kontak server: " + e, false);
+      });
+  }
+
+  saveBtn.addEventListener("click", function () {
+    if (!tokenEl.value.trim()) { showMsg("Isi token akses dulu.", false); return; }
+    saveBtn.disabled = true; saveBtn.textContent = "Menyimpan...";
+    readFieldsAsPayload(function (payload) {
+      fetch(API + "/values", { method: "POST", headers: authHeaders(), body: JSON.stringify(payload) })
+        .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+        .then(function (res) {
+          saveBtn.disabled = false; saveBtn.textContent = "Simpan semua ke values_tiktok.json";
+          if (res.status === 200 && res.body.ok) {
+            showMsg("Tersimpan: " + res.body.saved.join(", "), true);
+          } else if (res.status === 401) {
+            showMsg("Token salah/belum diisi.", false);
+          } else {
+            showMsg(res.body.error || "Gagal (tak diketahui).", false);
+          }
+        })
+        .catch(function (e) {
+          saveBtn.disabled = false; saveBtn.textContent = "Simpan semua ke values_tiktok.json";
+          showMsg("Gagal kontak server: " + e, false);
+        });
+    });
+  });
+
+  loadSchema();
+})();
+</script>
+</body>
+</html>
