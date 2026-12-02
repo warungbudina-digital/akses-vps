@@ -1,0 +1,48 @@
+{
+  "_tentang": "Peta LANGKAH per kolom FB Page. Jangan diubah isinya kecuali Facebook mengubah UI mereka. Untuk ganti KONTEN yang ditulis, edit values.json -- bukan file ini.",
+  "page_id": "61595521889739",
+  "page_url": "https://www.facebook.com/profile.php?id=61595521889739",
+  "page_title_contains": "Clipper gogobud",
+  "fields": {
+    "bio": {
+      "label": "Deskripsi singkat (Bio) di tab Tentang > Intro",
+      "form_type": "textarea",
+      "form_order": 1,
+      "open_editor": [
+        { "kind": "click", "selector": "role=tab[name=\"Tentang\"]" },
+        { "kind": "wait", "timeMs": 2500 },
+        { "kind": "click", "selector": "role=tab[name=\"Intro\"]", "timeoutMs": 15000 },
+        { "kind": "wait", "timeMs": 1000 }
+      ],
+      "trigger_candidates": [
+        "role=button[name=\"Tentang Anda\"]",
+        "h2:text-is(\"Bio\") ~ * >> role=button[name=\"Edit\"]"
+      ],
+      "trigger_note": "DIKOREKSI 22/11 (2x percobaan): sempat diduga 'Intro' tak ada (step 1) lalu dicoba ganti 'Rincian' -- TERNYATA SALAH, 'Rincian' isinya field bisnis (Penilaian/Kisaran harga/Alamat/Jam Buka), BUKAN bio (dibuktikan via screenshot dry-run). Screenshot BERIKUTNYA justru membuktikan 'Intro' ADA di sidebar, cuma mungkin belum sempat kebaca di percobaan DOM-read sebelumnya (sidebar lazy-render + wait 1500ms kurang). Dikembalikan ke 'Intro' -- sekarang aman dicoba ulang krn timeoutMs klik sudah di-fix (8dtk, cukup utk nunggu render), fail-fast kalau beneran tak ketemu. WAJIB dry-run lagi + cek screenshot sebelum --yes.",
+      "value_selector": "role=textbox",
+      "fill_kind": "fill",
+      "submit_selector": "role=button[name=\"Simpan\"]",
+      "cancel_selector": "role=button[name=\"Batal\"]"
+    },
+    "profile_photo": {
+      "label": "Foto profil",
+      "form_type": "file",
+      "form_order": 2,
+      "open_editor": [
+        { "kind": "click", "selector": "role=button[name=\"Tindakan foto profil\"]" },
+        { "kind": "wait", "timeMs": 1200 },
+        { "kind": "click", "selector": "role=menuitem[name=\"Pilih foto profil\"]" },
+        { "kind": "wait", "timeMs": 1500 }
+      ],
+      "upload_selector": "div[role=\"dialog\"][aria-label=\"Pilih foto profil\"] input[type=\"file\"]",
+      "post_upload_wait_ms": 3000,
+      "save_candidates": [
+        "role=button[name=\"Simpan\"]",
+        "role=button[name=\"Gunakan sebagai foto profil\"]",
+        "role=button[name=\"Selesai\"]"
+      ],
+      "close_selector": "role=button[name=\"Tutup\"]",
+      "note": "Setelah upload, FB biasanya tampilkan crop/preview sendiri. Script mencoba save_candidates satu per satu; kalau tak ada yang cocok, tab EXPLORASI dibiarkan terbuka (tidak ditutup) supaya Anda bisa cek & klik Simpan manual di gui61-live, lalu jalankan --close-tab sendiri."
+    }
+  }
+}

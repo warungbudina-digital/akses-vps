@@ -1,0 +1,36 @@
+{
+  "_tentang": "Peta LANGKAH per kolom Instagram (akun Clipper gogobud / clipper_gogobud). UPDATE 22/11: selector BIO sudah diverifikasi live (evaluate DOM langsung, bukan tebakan) -- IG pakai <div role=\"button\"> bukan tag <button> asli, jadi selector CSS 'button:has-text(...)' TIDAK PERNAH cocok apa pun di halaman ini. Textarea bio tanpa aria-label/placeholder/name yg stabil, tapi cuma ADA SATU di halaman jadi selector 'textarea' polos aman dipakai. profile_photo MASIH BELUM diverifikasi (belum pernah klik 'Ubah foto' utk lihat dialog upload-nya) -- WAJIB dry-run dulu utk field itu. Untuk ganti KONTEN yang ditulis, edit values_ig.json -- bukan file ini.",
+  "page_url": "https://www.instagram.com/accounts/edit/",
+  "page_title_contains": "Edit profile",
+  "fields": {
+    "bio": {
+      "label": "Bio Instagram",
+      "form_type": "textarea",
+      "form_order": 1,
+      "open_editor": [],
+      "trigger_candidates": [],
+      "trigger_note": "IG beda dari FB: form bio langsung ada di halaman /accounts/edit/ (bukan di belakang dialog/tombol trigger) -- open_editor & trigger_candidates sengaja kosong, textarea diasumsikan sudah tampil begitu halaman selesai load.",
+      "value_selector": "textarea",
+      "fill_kind": "fill",
+      "submit_selector": "role=button[name=\"Kirim\"]",
+      "cancel_selector": null
+    },
+    "profile_photo": {
+      "label": "Foto profil Instagram",
+      "form_type": "file",
+      "form_order": 2,
+      "open_editor": [
+        { "kind": "click", "selector": "role=button[name=\"Ubah foto\"]", "timeoutMs": 10000 },
+        { "kind": "wait", "timeMs": 1000 }
+      ],
+      "upload_selector": "input[type=\"file\"]",
+      "post_upload_wait_ms": 3000,
+      "save_candidates": [
+        "role=button[name=\"Simpan\"]",
+        "role=button[name=\"Selesai\"]"
+      ],
+      "close_selector": "role=button[name=\"Tutup\"]",
+      "note": "22/11: tombol trigger dikoreksi ke teks nyata 'Ubah foto' (role=button, BUKAN tag <button>). Dikonfirmasi live: dialog 'Ubah Foto Profil' muncul dgn 3 opsi (Unggah foto/Hapus Foto Saat Ini/Batal), TAPI input[type=file] tersembunyi SUDAH ADA di titik ini (2 elemen, accept image/jpeg,png) -- upload bisa LANGSUNG ke situ, tak perlu klik 'Unggah foto'. save_candidates/close_selector SETELAH upload (UI crop/preview) MASIH TEBAKAN -- tak bisa diverifikasi tanpa upload beneran (dry-run sengaja berhenti sebelum upload). Pastikan values_ig.json['profile_photo'] berisi foto ASLI yang memang mau dipakai sebelum --yes, bukan placeholder test."
+    }
+  }
+}

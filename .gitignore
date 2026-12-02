@@ -56,6 +56,16 @@ viral-pipeline/reproductions/
 # Cache SFX Freesound GLOBAL lintas-job (sfx_fetch.py, v4) -- file mp3 +
 # manifest.json hasil fetch runtime, bukan kode.
 viral-pipeline/sfx-cache/
+# fb-page-editor: values*.json (state LIVE isian form, ditulis dashboard_api.py
+# runtime -- bukan kode, cuma values.example.json sbg template yg di-track),
+# uploads/ (foto profil diupload user), screenshots/ (artefak debug otomasi
+# browser, bisa berisi screenshot halaman live), __pycache__.
+fb-page-editor/__pycache__/
+fb-page-editor/uploads/
+fb-page-editor/screenshots/
+fb-page-editor/values.json
+fb-page-editor/values_*.json
+fb-page-editor/tiktok_discover_snapshot_modal.json
 
 # Go
 *.exe

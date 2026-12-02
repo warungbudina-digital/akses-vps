@@ -1,0 +1,20 @@
+{
+  "_tentang": "Peta LANGKAH kolom Bio TikTok (@yuninutrilitesaha, akun baru warungbudina@gmail.com, via gui61-live). Selector diverifikasi LIVE 27/11 lewat tiktok_discover.py (snapshot nyata, bukan tebakan) -- trigger [data-e2e=\"edit-profile-entrance\"] BERHASIL diklik, modal 'Edit profil' muncul dgn textbox role=textbox name=Bio (counter 0/80 -- limit TikTok 80 char, BUKAN 150 seperti IG) dan button Simpan (disabled sampai teks berubah). TIDAK ADA field link/website di modal ini -- akun Personal 0-follower, field itu baru muncul setelah ganti ke akun Bisnis/Kreator. Scope SENGAJA cuma 'bio' (bukan foto profil/username/nama) -- lihat project_yuni_blogger_seo_audit utk alasan.",
+  "page_url": "https://www.tiktok.com/@yuninutrilitesaha",
+  "page_title_contains": "yuninutrilitesaha",
+  "fields": {
+    "bio": {
+      "label": "Bio TikTok (maks 80 karakter -- counter asli ada di modal, screenshot dry-run akan menunjukkan sisa karakter)",
+      "form_type": "textarea",
+      "form_order": 1,
+      "open_editor": [
+        { "kind": "click", "selector": "[data-e2e=\"edit-profile-entrance\"]", "timeoutMs": 8000 },
+        { "kind": "wait", "timeMs": 1000 }
+      ],
+      "value_selector": "role=textbox[name=\"Bio\"]",
+      "fill_kind": "fill",
+      "submit_selector": "role=button[name=\"Simpan\"]",
+      "cancel_selector": "role=button[name=\"Batal\"]"
+    }
+  }
+}

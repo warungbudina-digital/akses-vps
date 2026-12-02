@@ -1,0 +1,5 @@
+{
+  "_cara_pakai": "Copy file ini jadi values.json, lalu isi field yang mau diubah. Field yang TIDAK ada di sini tidak akan disentuh (jalankan --field <nama> untuk pilih satu, atau --field all untuk semua yang ADA isinya di file ini).",
+  "bio": "Tulis bio/deskripsi baru Page di sini. Kosongkan string ini (atau hapus key-nya) kalau belum mau ganti bio.",
+  "profile_photo": "/path/ke/foto-baru.jpg"
+}
