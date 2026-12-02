@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Render Remotion — viral pipeline</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --border:#2a2f3a; --text:#e6e8eb; --muted:#9aa3af;
+          --accent:#4f8cff; --ok:#3ecf8e; --err:#ff5d5d; --warn:#f5a623; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:640px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:16px 0 6px; }
+  input[type=text], input[type=password], textarea {
+    width:100%; padding:10px 12px; background:var(--card); border:1px solid var(--border);
+    border-radius:8px; color:var(--text); font-size:15px; font-family:inherit;
+  }
+  textarea { resize:vertical; min-height:60px; }
+  textarea#propsJson, textarea#scenespecJson { min-height:280px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  textarea#scenespecJson { min-height:140px; }
+  button { margin-top:20px; width:100%; padding:12px; border:none; border-radius:8px;
+    background:var(--accent); color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button.secondary { background:var(--card); border:1px solid var(--border); color:var(--text); margin-top:10px; }
+  button:disabled { opacity:.5; cursor:default; }
+  #msg { margin-top:14px; font-size:14px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; }
+  #msg.ok { display:block; background:rgba(62,207,142,.12); color:var(--ok); border:1px solid rgba(62,207,142,.3); }
+  #msg.err { display:block; background:rgba(255,93,93,.12); color:var(--err); border:1px solid rgba(255,93,93,.3); }
+  #msg.warn { display:block; background:rgba(245,166,35,.12); color:var(--warn); border:1px solid rgba(245,166,35,.3); }
+  #msg.info { display:block; background:rgba(79,140,255,.1); color:var(--accent); border:1px solid rgba(79,140,255,.3); }
+  details { margin-top:28px; color:var(--muted); font-size:13px; }
+  a { color:var(--accent); }
+  code { background:var(--card); padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Render Remotion (ReproFromIR)</h1>
+  <p class="sub">Tempel isi file <code>&lt;job&gt;.remotion-props.json</code> yang sudah jadi (hasil <code>ir_to_remotion.py</code>). Sistem otomatis render via GitHub Actions lalu kirim hasilnya ke RN7 (<code>/sdcard/Movies/Seal/remotion/</code>, subfolder khusus hasil Remotion, bersebelahan dengan footage manual Pexels/Pixabay di <code>Seal/</code>).</p>
+
+  <form id="f">
+    <label for="jobId">Job ID</label>
+    <input type="text" id="jobId" placeholder="35 (atau job-35)" autocomplete="off" required>
+
+    <label for="propsJson">Isi file remotion-props.json</label>
+    <textarea id="propsJson" placeholder='{"fps":30,"width":720,"height":1280,"total_frames":1758,"captions":[...],"phases":[...]}' required></textarea>
+
+    <label for="scenespecJson">Isi file scenespec.json (opsional — kosongkan utk render hijau polos seperti biasa)</label>
+    <textarea id="scenespecJson" placeholder='{"version":1,"palette":{...},"scenes":[{"from_frame":0,"duration_frames":...,"template":"counter-reveal","params":{...}}]}'></textarea>
+
+    <button type="submit" id="btn">Render &amp; kirim ke RN7</button>
+  </form>
+  <div id="msg"></div>
+  <button type="button" id="retryBtn" class="secondary" style="display:none;">Retry</button>
+
+  <details>
+    <summary>Token akses</summary>
+    <label for="token">Bearer token (disimpan di browser ini saja, sama dengan halaman lain)</label>
+    <input type="password" id="token" placeholder="tempel token sekali, lalu tersimpan">
+  </details>
+
+  <p class="sub" style="margin-top:28px;">Lihat antrean &amp; hasil: <a href="/">dashboard</a> &middot; <a href="/input.html">input URL baru</a> &middot; <a href="/manual-fetch.html">manual-fetch footage</a></p>
+</div>
+
+<script>
+(function () {
+  var TOKEN_KEY = "viral_dashboard_token";
+  var LAST_JOB_KEY = "viral_remotion_last_job";
+  var tokenEl = document.getElementById("token");
+  var jobIdEl = document.getElementById("jobId");
+  var propsEl = document.getElementById("propsJson");
+  var scenespecEl = document.getElementById("scenespecJson");
+  var btn = document.getElementById("btn");
+  var retryBtn = document.getElementById("retryBtn");
+  var msg = document.getElementById("msg");
+  var pollTimer = null;
+
+  try { tokenEl.value = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+  try {
+    var lastJob = localStorage.getItem(LAST_JOB_KEY);
+    if (lastJob) jobIdEl.value = lastJob;
+  } catch (e) {}
+
+  function showMsg(text, cls) {
+    msg.textContent = text;
+    msg.className = cls;
+    msg.style.display = "block";
+  }
+
+  var STAGE_LABEL = {
+    dispatching: "Mengirim ke GitHub Actions...",
+    rendering: "Render berjalan di GitHub Actions...",
+    downloading_artifact: "Render selesai, mengunduh video...",
+    muxing_audio: "Menyisipkan sound effect otomatis...",
+    pushing_rn7: "Mengirim video ke RN7 via adb...",
+    done: "Selesai",
+    paused_rn7_offline: "RN7 tak terjangkau, video tersimpan sementara",
+    interrupted: "Service sempat restart di tengah proses",
+    error: "Gagal"
+  };
+
+  function renderStatus(st) {
+    var label = STAGE_LABEL[st.state] || st.state;
+    var text = label + "\n" + (st.message || "");
+    if (st.run_url) text += "\n" + st.run_url;
+    var cls = "info";
+    if (st.state === "done") cls = "ok";
+    else if (st.state === "error") cls = "err";
+    else if (st.state === "paused_rn7_offline" || st.state === "interrupted") cls = "warn";
+    showMsg(text, cls);
+
+    var showRetry = st.state === "paused_rn7_offline" || st.state === "interrupted" ||
+      (st.state === "error" && st.error_stage === "pushing_rn7");
+    retryBtn.style.display = showRetry ? "block" : "none";
+
+    var stillRunning = (st.state === "dispatching" || st.state === "rendering" ||
+      st.state === "downloading_artifact" || st.state === "muxing_audio" || st.state === "pushing_rn7");
+    if (!stillRunning && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      btn.disabled = false;
+      btn.textContent = "Render & kirim ke RN7";
+    }
+  }
+
+  function poll(jobId, token) {
+    fetch("/api/remotion/jobs/" + encodeURIComponent(jobId) + "/status", {
+      headers: { "Authorization": "Bearer " + token }
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (res.status === 200 && res.body.ok) {
+          renderStatus(res.body.status);
+        }
+      }).catch(function () {});
+  }
+
+  function startPoll(jobId, token) {
+    if (pollTimer) clearInterval(pollTimer);
+    poll(jobId, token);
+    pollTimer = setInterval(function () { poll(jobId, token); }, 5000);
+  }
+
+  document.getElementById("f").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var jobId = jobIdEl.value.trim();
+    var propsRaw = propsEl.value.trim();
+    var scenespecRaw = scenespecEl.value.trim();
+    var token = tokenEl.value.trim();
+    msg.className = ""; msg.style.display = "none";
+    retryBtn.style.display = "none";
+
+    if (!jobId || !propsRaw) return;
+    if (!token) {
+      showMsg("Isi token akses dulu (lihat bagian \"Token akses\").", "err");
+      return;
+    }
+    try {
+      JSON.parse(propsRaw);
+    } catch (e) {
+      showMsg("JSON props tak valid: " + e.message, "err");
+      return;
+    }
+    if (scenespecRaw) {
+      try {
+        JSON.parse(scenespecRaw);
+      } catch (e) {
+        showMsg("JSON scenespec tak valid: " + e.message, "err");
+        return;
+      }
+    }
+    try { localStorage.setItem(TOKEN_KEY, token); } catch (e) {}
+    try { localStorage.setItem(LAST_JOB_KEY, jobId); } catch (e) {}
+
+    var payload = { props_json: propsRaw };
+    if (scenespecRaw) payload.scenespec_json = scenespecRaw;
+
+    btn.disabled = true; btn.textContent = "Mengirim...";
+    fetch("/api/remotion/jobs/" + encodeURIComponent(jobId) + "/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (res.status === 202 && res.body.ok) {
+          showMsg("Diterima, mulai render...", "info");
+          startPoll(jobId, token);
+        } else {
+          btn.disabled = false; btn.textContent = "Render & kirim ke RN7";
+          if (res.status === 401) {
+            showMsg("Token salah/belum diisi.", "err");
+          } else {
+            showMsg((res.body && res.body.error) || "Gagal (tak diketahui).", "err");
+          }
+        }
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = "Render & kirim ke RN7";
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+
+  retryBtn.addEventListener("click", function () {
+    var jobId = jobIdEl.value.trim();
+    var token = tokenEl.value.trim();
+    if (!jobId || !token) return;
+    retryBtn.disabled = true;
+    fetch("/api/remotion/jobs/" + encodeURIComponent(jobId) + "/retry", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + token }
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        retryBtn.disabled = false;
+        if ((res.status === 200 || res.status === 202) && res.body.ok) {
+          showMsg(res.body.message || "Mengulang...", "info");
+          btn.disabled = true; btn.textContent = "Render & kirim ke RN7";
+          startPoll(jobId, token);
+        } else {
+          showMsg((res.body && res.body.error) || "Gagal retry.", "err");
+        }
+      })
+      .catch(function (e) {
+        retryBtn.disabled = false;
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+})();
+</script>
+</body>
+</html>
