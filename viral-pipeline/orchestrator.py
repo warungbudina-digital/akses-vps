@@ -63,6 +63,14 @@ IR_TO_VN    = os.path.expanduser("~/viral-pipeline/ir_to_vn.py")   # jalan LOKAL
 # rn7-template-sync.sh) bareng vn-blueprint.json/cutlist.txt/dll -- user review
 # & edit manual dulu di sana, baru tempel ke input_remotion.html.
 IR_TO_REMOTION = os.path.expanduser("~/viral-pipeline/ir_to_remotion.py")
+# (2026-11-30, permintaan user) tiap job analyzed SEKALIAN hasilkan 1 ZIP
+# "handoff" (repo remotion-gha-test + data job ini + briefing) -- dasar
+# diserahkan ke AI lain (akun terpisah) utk revisi/rekonstruksi scene yg
+# belum ditemplate. ZIP ditaruh LANGSUNG di outdir (reproductions/job-<id>/)
+# via --dest, SEBELUM push_reproduction_template() -- supaya ikut APA ADANYA
+# ke raw-template/ (Gdrive -> RN7 Markor, jalur sama persis file lain di
+# outdir ini), bukan jalur kirim terpisah.
+HANDOFF_SCRIPT = os.path.expanduser("~/akses-vps/viral-pipeline/package_remotion_handoff.py")
 REPRO_DIR   = os.path.expanduser("~/viral-pipeline/reproductions")  # <dir>/job-<id>/job-<id>.*
 # (2026-08-29) Jalur C permintaan user: sekalian sumber-kan footage stok
 # MENTAH (Pexels+Pixabay, per babak) & kirim ke Gdrive raw -- bahan siap
@@ -325,6 +333,30 @@ def build_remotion_props(job, outdir):
         return
     log(f"  remotion-props tersimpan: {base}.remotion-props.json")
 
+def build_remotion_handoff(job, outdir):
+    """(2026-11-30) Sibling build_remotion_props() -- bungkus outdir INI (+
+    copy repo remotion-gha-test terbaru dari ~/akses-vps/backup/, + house-style
+    rules + briefing) jadi 1 ZIP via package_remotion_handoff.py --dest outdir,
+    supaya ZIP ikut APA ADANYA ke raw-template/ oleh push_reproduction_template()
+    tepat sesudah fungsi ini (bukan jalur kirim terpisah). Best-effort PENUH
+    sama pola build_remotion_props(): job sudah 'analyzed', kegagalan di sini
+    (repo backup tak ketemu, python exception, dll) TAK PERNAH menggagalkan
+    job -- job cuma kehilangan bonus ZIP kali ini."""
+    jid = job["id"]
+    base = os.path.join(outdir, f"job-{jid}")
+    if not os.path.isfile(base + ".ir.json"):
+        log(f"  (remotion-handoff: {base}.ir.json tak ada, dilewati)")
+        return
+    # timeout 180 (bukan 60) -- (v4) sejak package_remotion_handoff.py juga
+    # fetch SFX dari Freesound (sfx_fetch.ensure_cached), job PERTAMA yg
+    # butuh kategori baru perlu waktu jaringan nyata; cache-hit tetap cepat.
+    r = sh_safe(["python3", HANDOFF_SCRIPT, str(jid), "--dest", outdir], timeout=180)
+    if r.returncode != 0:
+        log(f"  (remotion-handoff gagal utk job {jid}, dilewati):",
+            (r.stderr or r.stdout or "").strip()[:250])
+        return
+    log("  remotion-handoff ZIP:", (r.stdout or "").strip().splitlines()[-1][:150] if r.stdout else "(ok)")
+
 _CAT_LABEL = {"viral_video": "Viral", "menuju_viral_video": "Menuju Viral"}
 
 def write_title_md(job, outdir):
@@ -577,6 +609,7 @@ def main():
                 write_title_md(job, outdir)                      # best-effort, tak pernah gagalkan job
                 fetch_and_push_footage(job, outdir)              # best-effort, tak pernah gagalkan job
                 build_remotion_props(job, outdir)                # best-effort, SEBELUM push di bawah
+                build_remotion_handoff(job, outdir)              # best-effort, SEBELUM push di bawah
                 push_reproduction_template(job, outdir)          # best-effort, tak pernah gagalkan job
             split_and_push_raw(job, relpath, title)              # best-effort, tak pernah gagalkan job
             cleanup(job["id"])

@@ -53,6 +53,9 @@ nginx/dashboards/editor/footage-index.json
 # Output reproduksi VN per-job (ir_to_vn.py, dibuat otomatis oleh
 # orchestrator.py sejak 2026-08-28) -- data hasil run, bukan kode.
 viral-pipeline/reproductions/
+# Cache SFX Freesound GLOBAL lintas-job (sfx_fetch.py, v4) -- file mp3 +
+# manifest.json hasil fetch runtime, bukan kode.
+viral-pipeline/sfx-cache/
 
 # Go
 *.exe
