@@ -4,6 +4,9 @@ import argparse, json, os, re, subprocess, sys, time, urllib.request
 PORT = 9222
 CHROME_CDP_DIR = r"C:\chrome-cdp"
 LOG = os.path.join(CHROME_CDP_DIR, "open-cs.log")
+# (2026-11-12) dibaca daytime-watchdog.ps1 utk tahu profil mana yg perlu
+# dicoba ulang -- lihat process_one().
+STATUS_FILE = os.path.join(CHROME_CDP_DIR, "profile-status.json")
 DESKTOP = os.path.join(os.environ["USERPROFILE"], "Desktop")
 SCLOUDSHELL = r"D:\scloudshell"
 
@@ -37,6 +40,21 @@ EXPECTED_ACCOUNT = {
 STAGGER_SECS = 18
 READY_TIMEOUT = 180
 READY_POLL = 5
+# (2026-11-12 fix, root cause via /advisor setelah reproduksi live: balibruntattour+
+# gogobuda+yuni BERTURUT-TURUT "STATUS TAK PASTI" sepanjang siang, tail scrape
+# selalu terpotong PERSIS di banner apt-get "proceed in 5 seconds or on any key" --
+# jauh SEBELUM baris "SSH ACCESS READY"/"DONE" yg dicetak belakangan oleh ketiga
+# *-bootstraps.sh, dikonfirmasi: markernya ADA di file, bukan hilang. Scrape
+# TUNGGAL di akhir run_tool("cshell.py","run",...) cuma nunggu cukup lama utk
+# verifikasi KETIKAN masuk (echo-check), BUKAN utk tunggu seluruh script
+# (apt-get update/install+setup wireguard+tulis SSH key) selesai jalan di VM.
+# Akibatnya node yg SEBENARNYA sukses dicap gagal -> daytime-watchdog.ps1 (baca
+# profile-status.json) retry ulang profil yg sudah sehat, nutup tab yg
+# sebenarnya baik2 saja & memicu ulang apt-get dari nol tiap ~25mnt (reproduksi
+# live 12/11: .61 uptime 23mnt jadi unreachable persis setelah 1 siklus retry).
+# Fix: POLL scrape ulang sampai BOOTSTRAP_POLL_TIMEOUT drpd percaya 1 scrape awal.
+BOOTSTRAP_POLL_TIMEOUT = 180
+BOOTSTRAP_POLL_INTERVAL = 10
 # (2026-08-31) batas tunggu tab baru muncul di CDP setelah shortcut diklik.
 OPEN_TIMEOUT = 60
 # (2026-08-31 fix #2) batas tunggu CDP siap SETELAH ensure-chrome-cdp.ps1
@@ -316,21 +334,97 @@ def bootstrap(p, tid):
     tail = out.strip()[-600:]
     log("[%s] bootstrap run rc=%s:\n%s" % (p["name"], rc, tail))
     ok = ("SSH ACCESS READY" in out) or ("watchdog aktif" in out) or ("DONE" in out)
+    # (2026-11-12 fix) scrape di atas sering kena di tengah apt-get, jauh sblm
+    # marker sukses tercetak -- poll scrape ULANG (bukan vonis langsung dari
+    # satu tangkapan) sampai BOOTSTRAP_POLL_TIMEOUT. Keluar SEGERA begitu
+    # marker ketemu (kasus normal beberapa puluh detik); murni menambah
+    # kesabaran, bukan menambah tunggu kalau memang sudah selesai.
+    if not ok:
+        deadline = time.time() + BOOTSTRAP_POLL_TIMEOUT
+        while not ok and time.time() < deadline:
+            time.sleep(BOOTSTRAP_POLL_INTERVAL)
+            if not cdp_alive():
+                log("[%s] ERROR: CDP hilang saat polling hasil bootstrap." % p["name"])
+                break
+            rc2, out2 = run_tool("cshell.py", "scrape", tid, "40", timeout=20)
+            if rc2 == 0:
+                ok = ("SSH ACCESS READY" in out2) or ("watchdog aktif" in out2) or ("DONE" in out2)
+                if not ok:
+                    log("[%s] polling bootstrap... belum ada marker (sisa %ds)." %
+                        (p["name"], int(deadline - time.time())))
     log("[%s] bootstrap %s." % (p["name"], "SUKSES" if ok else "STATUS TAK PASTI (cek log/scrape manual)"))
     return ok
 
 
+MAX_PROFILE_ATTEMPTS = 3
+RETRY_BACKOFF = [15, 45]  # detik: jeda attempt1->2, attempt2->3
+
+
+def _write_status(name, ok):
+    data = {}
+    try:
+        if os.path.exists(STATUS_FILE):
+            with open(STATUS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+    except Exception:
+        data = {}
+    data[name] = {"ok": bool(ok), "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+    except Exception as e:
+        log("WARN gagal tulis %s: %s" % (STATUS_FILE, e))
+
+
+def close_tab(tid):
+    """Tutup tab CDP (BUKAN reuse) sblm retry -- attempt berikutnya dapat
+    window bersih, bukan window yg sudah terbukti bermasalah (mis. nyangkut
+    di picker profil atau tab zombie reconnect-loop, lihat cdp_authorize.py)."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/close/%s" % (PORT, tid), timeout=5) as r:
+            r.read()
+    except Exception as e:
+        log("WARN gagal tutup tab %s: %s" % (tid, e))
+
+
 def process_one(p):
-    """Buka + bootstrap SATU profil. Dipakai baik mode single-profile maupun
-    mode legacy all-3 (dipanggil per-item setelah tab-nya sendiri terbuka)."""
-    tid = open_profile(p)
-    if not tid:
-        log("[%s] SKIP bootstrap (tab id tak diketahui)." % p["name"])
-        return False
-    if wait_ready(p["name"], tid):
-        return bootstrap(p, tid)
-    log("[%s] SKIP bootstrap (prompt tak siap)." % p["name"])
-    return False
+    """Buka + bootstrap SATU profil, dgn retry-with-backoff.
+
+    (2026-11-12 fix, root cause sesi 12/11 + [[project_cloudshell_automation]])
+    SEBELUM INI: satu profil cuma dicoba SEKALI per hari -- hub cs-auto-deploy
+    cuma MEMBACA hasilnya, tak pernah memicu ulang, dan Lapis 3 (recovery
+    manual dari hub) sudah DIHAPUS PERMANEN 8/11. Jadi SATU glitch transien
+    (prompt lambat, typing kepotong, VM cold-start lambat, Chrome nyangkut di
+    picker profil -- keempatnya TERBUKTI terjadi live hari ini di 2 profil
+    berbeda) = node itu mati SEPANJANG SISA HARI, bukan krn satu bug spesifik
+    tapi krn desain "sekali coba, tak ada jalan balik". Perbaikannya di level
+    desain: retry DI SINI (level keseluruhan tab+bootstrap), terpisah dari
+    retry level-keystroke yg sudah ada di op_run() dan level-reuse-tab di
+    find_existing_tab(). Status ditulis ke STATUS_FILE supaya
+    daytime-watchdog.ps1 (terpisah, jalan tiap ~25mnt) tahu profil mana yg
+    masih perlu dicoba ulang TANPA perlu bantuan hub sama sekali."""
+    ok = False
+    for attempt in range(1, MAX_PROFILE_ATTEMPTS + 1):
+        tid = open_profile(p)
+        if not tid:
+            log("[%s] SKIP bootstrap (tab id tak diketahui) [percobaan %d/%d]." %
+                (p["name"], attempt, MAX_PROFILE_ATTEMPTS))
+        elif wait_ready(p["name"], tid):
+            ok = bootstrap(p, tid)
+        else:
+            log("[%s] SKIP bootstrap (prompt tak siap) [percobaan %d/%d]." %
+                (p["name"], attempt, MAX_PROFILE_ATTEMPTS))
+        if ok:
+            break
+        if attempt < MAX_PROFILE_ATTEMPTS:
+            if tid:
+                close_tab(tid)
+            backoff = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+            log("[%s] percobaan %d/%d gagal -- tutup tab, tunggu %ss, retry..." %
+                (p["name"], attempt, MAX_PROFILE_ATTEMPTS, backoff))
+            time.sleep(backoff)
+    _write_status(p["name"], ok)
+    return ok
 
 
 def main():
@@ -377,3 +471,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

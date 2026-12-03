@@ -1,4 +1,4 @@
-# =====================================================================
+﻿# =====================================================================
 # run-daily-launch.ps1 -- launcher Cloud Shell harian, DIJALANKAN DI LAPTOP.
 #
 # PERUBAHAN ARSITEKTUR (2026-08-31, permintaan user):
@@ -116,6 +116,46 @@ foreach ($t in @('Profile 10','Profile 26','Profile 29','Profile 11')) {
         if ($new -ne $raw) { Set-Content -Path $pf -Value $new -NoNewline -Encoding UTF8; Log ("  {0}: exit_type dipatch Normal (cegah restore tab lama)." -f $t) }
       }
     } catch {}
+  }
+}
+
+# (2026-12-04 fix, insiden yuni/.50) Chrome punya ProfileShortcutManager sendiri yang
+# "memperbaiki" shortcut Desktop milik tiap profil kalau nama/avatar profil itu berubah
+# (gaia_name/gaia_picture) -- diamati live: Profile 10 (yuni) avatar+ikon berubah
+# 2026-12-03 08:25:54, dan 1 detik sebelumnya shortcut "Cloud Shell - yuni.lnk" ditimpa
+# jadi cuma --profile-directory="Profile 10" (URL+flag CDP HILANG). Akibatnya setiap klik
+# shortcut cuma buka tab kosong (chrome://newtab/), bukan Cloud Shell -> filter
+# shell_target_ids() di open-and-bootstrap-cs.py tak pernah cocok -> "tab baru tak
+# terdeteksi" 3x percobaan, profil mati. Chrome bisa menimpa ini lagi kapan saja avatar/nama
+# berubah -- maka args shortcut DITEGASKAN ULANG di sini tiap boot, sama spt exit_type di atas.
+$shortcutSpecs = @(
+  @{ Name = 'Cloud Shell - yuni.lnk';         Profile = 'Profile 10' }
+  @{ Name = 'Cloud Shell - balibruntat.lnk';  Profile = 'Profile 29' }
+  @{ Name = 'Cloud Shell - gogobuda.lnk';     Profile = 'Profile 26' }
+)
+$chromeExe = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+$chromeAppDir = 'C:\Program Files\Google\Chrome\Application'
+$wsh = New-Object -ComObject WScript.Shell
+foreach ($spec in $shortcutSpecs) {
+  $lnkPath = Join-Path $desktop $spec.Name
+  $wantArgs = ('--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --profile-directory="{0}" "https://shell.cloud.google.com/?ephemeral=true"' -f $spec.Profile)
+  try {
+    if (-not (Test-Path $lnkPath)) {
+      Log ("  WARN {0}: shortcut tak ditemukan, SKIP guard." -f $spec.Name)
+      continue
+    }
+    $lnk = $wsh.CreateShortcut($lnkPath)
+    if ($lnk.TargetPath -ne $chromeExe -or $lnk.Arguments -ne $wantArgs -or $lnk.WorkingDirectory -ne $chromeAppDir) {
+      $bak = $lnkPath + ('.bak-{0}-shortcut-guard' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+      Copy-Item -LiteralPath $lnkPath -Destination $bak -ErrorAction SilentlyContinue
+      $lnk.TargetPath = $chromeExe
+      $lnk.Arguments = $wantArgs
+      $lnk.WorkingDirectory = $chromeAppDir
+      $lnk.Save()
+      Log ("  PERBAIKAN: {0} args tak sesuai (kemungkinan ditimpa Chrome ProfileShortcutManager) -> ditegaskan ulang. Backup: {1}" -f $spec.Name, (Split-Path $bak -Leaf))
+    }
+  } catch {
+    Log ("  WARN gagal cek/perbaiki shortcut {0}: {1}" -f $spec.Name, $_.Exception.Message)
   }
 }
 

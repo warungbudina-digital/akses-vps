@@ -221,16 +221,66 @@ def op_run(sel, cmd, wait=2.5, mode="key"):
         # reproduksi live: attempt 1 DAN 2 sama2 gagal ter-echo, WG tunnel tak
         # pernah naik) -- naikkan ke 3 attempt. Caller (open-and-bootstrap-cs.py)
         # ikut dinaikkan timeout-nya (90->130s) supaya attempt ke-3 tak kepotong.
-        marker = cmd.strip().split(" ", 1)[0] if cmd.strip() else ""
+        #
+        # (2026-11-12 fix, root cause insiden gogobuda hari ini) marker LAMA
+        # cuma kata PERTAMA command ("chmod +x gogobuda-bootstraps.sh && sudo
+        # bash ..." -> marker="chmod"). Keytype() kirim 1 event CDP per
+        # karakter; kalau ketikan kepotong di tengah (reproduksi live: scrape
+        # cuma "chmod +x gogo"), kata pertama SUDAH ter-echo duluan -> cek
+        # lolos -> loop break TANPA retry -> Enter ditembak ke command
+        # TERPOTONG. Echo check sekarang wajib cocokkan SELURUH command.
+        #
+        # (2026-11-12 fix #2, SAMA HARI -- ketemu lewat uji live balibruntattour)
+        # normalisasi "gabung whitespace jadi 1 spasi" TERNYATA salah: nama file
+        # balibruntattour-bootstraps.sh lebih panjang drpd gogobuda punya ->
+        # command TOTAL (prompt + command) lebih gampang lewat lebar terminal ->
+        # xterm wrap BARIS DI TENGAH KATA (soft-wrap, TANPA menyisipkan karakter
+        # apa pun -- cuma representasi visual). innerText xterm memberi '\n' di
+        # titik wrap itu; gabung-jadi-1-spasi lalu MENYISIPKAN spasi palsu di
+        # tengah kata ("...bootstraps.sh" jadi "...boot straps.sh") -> substring
+        # marker tak pernah cocok walau command ASLINYA utuh & sudah benar jalan
+        # di VM (dikonfirmasi live: WG handshake balibruntattour tetap naik walau
+        # cek ini melaporkan gagal 3x). Fix: buang SEMUA whitespace (bukan cuma
+        # rapikan) dari marker MAUPUN hasil scrape sblm dibandingkan -- wrap
+        # murni visual, tak pernah menambah/menghapus karakter asli, jadi
+        # perbandingan tanpa-spasi ini tetap benar membedakan "terpotong asli"
+        # (hasil jadi PREFIX pendek, bukan isi penuh) dari "cuma ter-wrap".
+        marker = "".join(cmd.split()) if cmd.strip() else ""
         out = ""
         MAX_ATTEMPT = 3
         for attempt in range(1, MAX_ATTEMPT + 1):
             c.front(); time.sleep(0.4); c.focus(); c.type_cmd(cmd, mode)
             time.sleep(wait); c.front(); time.sleep(0.3)
             out = c.scrape()
-            if not marker or marker in out or attempt == MAX_ATTEMPT:
+            norm_out = "".join(out.split())
+            # (2026-11-12 fix #3, root cause insiden yuni -- marker LOLOS tapi
+            # command TAK PERNAH jalan) `marker in norm_out` cuma cek SUBSTRING,
+            # buta thd apa yg nyelip SEBELUM command kita di baris yg SAMA.
+            # Reproduksi live: scrape nunjukkan "...cloudshell:~$1;2c0;276;0c
+            # chmod+xwarungbudina..." -- balasan query VT100 Device Attributes
+            # (DA1 "?1;2c" + DA2 "0;276;0c", lihat [[feedback_bootstrap_cmd_
+            # silent_dropout]]) entah knp ikut "ter-echo" PAS bareng kita mulai
+            # ngetik, nyelip SEBELUM (bukan DI TENGAH) command kita -- command
+            # kita sendiri tetap utuh sbg substring, jadi cek lama bilang
+            # "lolos". Titik-koma di dalam sampah itu bikin bash pecah jadi
+            # beberapa command terpisah yg SEMUA gagal (not found), termasuk
+            # chmod/sudo bash kita -- walau "ter-echo penuh" menurut cek lama.
+            # Fix: command kita wajib NEMPEL LANGSUNG ke prompt ("$"/"#"), tak
+            # boleh ada apa pun nyelip di antaranya.
+            idx = norm_out.rfind(marker) if marker else -1
+            ok_clean = (not marker) or (idx >= 0 and (idx == 0 or norm_out[idx - 1] in "$#"))
+            if ok_clean or attempt == MAX_ATTEMPT:
                 break
-            sys.stderr.write("WARN: '%s' tak ter-echo, retry ke-%d...\n" % (marker, attempt + 1))
+            if idx >= 0:
+                sys.stderr.write("WARN: command ter-echo TAPI baris TERKONTAMINASI "
+                                  "(char sblm command: %r), retry ke-%d...\n" %
+                                  (norm_out[idx - 1] if idx > 0 else "", attempt + 1))
+            else:
+                sys.stderr.write("WARN: command tak ter-echo PENUH, retry ke-%d...\n" % (attempt + 1))
+            # baris yg terkontaminasi mungkin sudah SEMPAT jalan (Enter sudah
+            # ditembak type_cmd()) -- Ctrl+C jaga2 kalau ada sisa proses nyangkut
+            # sblm attempt berikutnya (type_cmd() sendiri sudah ctrlu() di awal).
+            c.front(); time.sleep(0.2); c.focus(); c.ctrlc(); time.sleep(0.5)
             time.sleep(1.0)
         print("\n".join(out.split("\n")[-40:]))
     finally:
@@ -266,3 +316,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
