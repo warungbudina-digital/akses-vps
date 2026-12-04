@@ -30,6 +30,17 @@ Pemakaian:
 
 Exit: 0 (selalu -- kegagalan per-fase cuma skip diam2, nol error fatal
 kecuali kedua plan file tak ada sama sekali).
+
+(2026-12-04) PERINGATAN QUERY BELUM DI-REVIEW: plan .pexels-plan.json/
+.pixabay-plan.json defaultnya berisi query OTOMATIS dari semantic_to_query()
+-- cuma 14 label genre CLIP zero-shot (lihat SEMANTIC_QUERY_MAP di
+stock_common.py), BUKAN paham isi narasi. Insiden nyata job-3: 0/45 fase
+di-review manual -> 62% fase cuma dapat 1 keyword sama ("laptop typing
+technology"), footage generik/berulang. Resolver ini SEKARANG mencatat
+status review (field "query_review" di output + warning log) tapi TETAP
+lanjut (kontrak exit=0 di atas tak berubah) -- b-roll cuma latar redup,
+bukan konten utama, jadi "generik tapi masuk akal" dianggap cukup kecuali
+user sengaja mau akurasi lebih baik via manual-fetch.html dulu.
 """
 import argparse
 import json
@@ -163,6 +174,19 @@ def to_frame(sec, fps):
     return round((sec or 0) * fps)
 
 
+def count_reviewed(pe_phases, pi_phases, n):
+    """Berapa fase sudah pakai query MANUAL (override via manual-fetch.html),
+    bukan semantic_to_query() otomatis dari 14 label zero-shot CLIP (lihat
+    SEMANTIC_QUERY_MAP di stock_common.py). query_is_override ditulis sama
+    persis di pexels-plan.json & pixabay-plan.json oleh pexels_fetch.py/
+    pixabay_fetch.py -- cukup cek salah satu True."""
+    return sum(
+        1 for i in range(n)
+        if (pe_phases.get(i) or {}).get("query_is_override")
+        or (pi_phases.get(i) or {}).get("query_is_override")
+    )
+
+
 def resolve_phase(i, pexels_entry, pixabay_entry, fps, timeout, used_photo_urls):
     """1 fase -> dict broll item ATAU None (nol kandidat layak)."""
     for entry, provider in ((pexels_entry, "pexels"), (pixabay_entry, "pixabay")):
@@ -241,6 +265,29 @@ def main():
     pi_phases = {p["i"]: p for p in pixabay.get("phases", [])}
     n = max(max(pe_phases, default=-1), max(pi_phases, default=-1)) + 1
 
+    # Insiden nyata 4/12 (job-3): b-roll live dipasang pakai plan yg 0/45 fase
+    # di-review manual -- query 100% dari semantic_to_query() otomatis (14
+    # label genre CLIP zero-shot, lihat SEMANTIC_QUERY_MAP stock_common.py),
+    # hasilnya 62% fase job-3 nyatanya CUMA dapat 1 keyword yg sama ("laptop
+    # typing technology"). Ini akar masalah yg SAMA persis dgn kenapa
+    # orchestrator.py sudah mematikan fetch otomatis permanen 4/11 -- tapi
+    # broll_resolve.py lolos krn baca plan APA ADANYA tanpa cek status review.
+    # Keputusan user (4/12): job-3 TAK diulang (cuma latar redup, dampak kecil),
+    # tapi pengaman ini WAJIB ada supaya job depan tak kejadian diam-diam lagi.
+    n_reviewed = count_reviewed(pe_phases, pi_phases, n)
+    if n_reviewed == 0:
+        log(f"⚠️  PERINGATAN: 0/{n} fase pakai query MANUAL -- 100% masih query "
+            f"otomatis generik (semantic_to_query(), 14 label genre CLIP, lihat "
+            f"stock_common.SEMANTIC_QUERY_MAP). Footage b-roll KEMUNGKINAN "
+            f"generik/berulang (job-3 nyata: 62% fase cuma dapat 1 keyword sama). "
+            f"Review dulu via manual-fetch.html (baca .story-script.md, isi "
+            f"keyword per fase) sebelum render kalau mau relevansi lebih baik.")
+    elif n_reviewed < n:
+        log(f"⚠️  {n - n_reviewed}/{n} fase BELUM di-review manual (sisanya "
+            f"masih query otomatis generik) -- {n_reviewed}/{n} sudah override.")
+    else:
+        log(f"✅ semua {n} fase sudah pakai query manual (ter-review).")
+
     broll = []
     kinds_count = {"video": 0, "photo": 0, "still": 0}
     used_photo_urls = set()
@@ -257,9 +304,12 @@ def main():
         broll.append(item)
 
     out_path = a.out or (a.job_base + ".broll.json")
-    json.dump({"broll": broll}, open(out_path, "w"), ensure_ascii=False, indent=2)
+    json.dump({"broll": broll, "query_review": {"reviewed": n_reviewed, "total": n}},
+               open(out_path, "w"), ensure_ascii=False, indent=2)
     log(f"SELESAI: {len(broll)}/{n} fase dapat broll "
         f"(video={kinds_count['video']} photo={kinds_count['photo']} still={kinds_count['still']}) -> {out_path}")
+    if n_reviewed == 0:
+        log(f"⚠️  INGAT: query masih 100% otomatis-generik (0/{n} di-review) -- lihat peringatan di atas.")
     return 0
 
 
