@@ -135,6 +135,7 @@ $shortcutSpecs = @(
 )
 $chromeExe = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 $chromeAppDir = 'C:\Program Files\Google\Chrome\Application'
+$desktop = Join-Path $env:USERPROFILE 'Desktop'
 $wsh = New-Object -ComObject WScript.Shell
 foreach ($spec in $shortcutSpecs) {
   $lnkPath = Join-Path $desktop $spec.Name
