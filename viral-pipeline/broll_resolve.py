@@ -52,28 +52,48 @@ PIXABAY_PHOTO_API = "https://pixabay.com/api/"
 # ketat drpd percaya link yg sudah tersimpan -- beberapa job nyata ternyata
 # py 2560x1440 (QHD), lolos cap lama tapi berlebihan utk layer blur.
 MAX_BROLL_VIDEO_H = 1080
+# Insiden nyata 4/12: render job-3 gagal -- delayRender() OffthreadVideo di
+# GHA timeout 28s fetch 1 klip video b-roll. Akar bug: HEAD-check cuma
+# verifikasi link HIDUP, nol cek UKURAN FILE -- 4 dari 26 video item ternyata
+# 116-671MB (sumber mentah berdurasi sangat panjang, cuma potongan kecil yg
+# dipakai), vs populasi sehat job-3 yg mayoritas 4-16MB (maks wajar 48MB).
+# Proxy-fetch Remotion di 1 frame render tak sanggup tarik file sebesar itu
+# dlm window delayRender. Cap longgar di atas populasi sehat, ketat di bawah
+# outlier -- berlaku utk video DAN still (dua2nya bungkus OffthreadVideo).
+MAX_BROLL_VIDEO_BYTES = 60_000_000
 
 
-def head_ok(url, timeout=HEAD_TIMEOUT):
-    """URL hidup? HEAD dulu (hemat), GET range-0 kalau server tolak HEAD
+def head_info(url, timeout=HEAD_TIMEOUT):
+    """Kayak head_ok lama tapi juga kembalikan Content-Length (None kalau tak
+    ada/gagal diparse). HEAD dulu (hemat), GET range-0 kalau server tolak HEAD
     (sebagian CDN begitu) -- bukan unduh penuh, cuma byte pertama."""
     req = urllib.request.Request(url, method="HEAD",
                                   headers={"User-Agent": "viral-pipeline/broll_resolve"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return 200 <= r.status < 300
+            ok = 200 <= r.status < 300
+            size_hdr = r.headers.get("Content-Length")
+            return ok, (int(size_hdr) if size_hdr else None)
     except urllib.error.HTTPError as e:
         if e.code == 405:  # method not allowed -> coba GET ringan
             try:
                 req2 = urllib.request.Request(
                     url, headers={"User-Agent": "viral-pipeline/broll_resolve", "Range": "bytes=0-0"})
                 with urllib.request.urlopen(req2, timeout=timeout) as r:
-                    return 200 <= r.status < 300 or r.status == 206
+                    ok = 200 <= r.status < 300 or r.status == 206
+                    cr = r.headers.get("Content-Range")  # "bytes 0-0/<total>"
+                    size = int(cr.rsplit("/", 1)[-1]) if cr and "/" in cr else None
+                    return ok, size
             except Exception:
-                return False
-        return False
+                return False, None
+        return False, None
     except Exception:
-        return False
+        return False, None
+
+
+def head_ok(url, timeout=HEAD_TIMEOUT):
+    ok, _ = head_info(url, timeout)
+    return ok
 
 
 def pexels_photo_search(query, timeout=HEAD_TIMEOUT):
@@ -158,7 +178,17 @@ def resolve_phase(i, pexels_entry, pixabay_entry, fps, timeout, used_photo_urls)
         if too_big:
             log(f"  fase{i} ({provider}): klip {file_info.get('w')}x{file_info.get('h')} "
                 f"> {MAX_BROLL_VIDEO_H}p -- lewati video, coba foto/still")
-        if not too_big and clip_dur >= dur_sec and link and head_ok(link, timeout):
+        # 1 HEAD-check dipakai utk dua jalur (video DAN still) -- link yg
+        # kebesaran didiskualifikasi dari KEDUANYA sekaligus (lihat catatan
+        # MAX_BROLL_VIDEO_BYTES di atas).
+        link_ok = False
+        if link:
+            link_ok, link_size = head_info(link, timeout)
+            if link_ok and link_size is not None and link_size > MAX_BROLL_VIDEO_BYTES:
+                log(f"  fase{i} ({provider}): file {link_size/1e6:.0f}MB > "
+                    f"{MAX_BROLL_VIDEO_BYTES/1e6:.0f}MB -- lewati video+still, coba foto")
+                link_ok = False
+        if not too_big and clip_dur >= dur_sec and link_ok:
             return {
                 "from_frame": to_frame(start_sec, fps),
                 "duration_frames": to_frame(dur_sec, fps),
@@ -176,8 +206,8 @@ def resolve_phase(i, pexels_entry, pixabay_entry, fps, timeout, used_photo_urls)
                 "src": photo["src"],
                 "_provider": photo["provider"], "_phase": i,
             }
-        # foto gagal tapi klip pendek MASIH hidup -> still drpd buang kandidat
-        if link and head_ok(link, timeout):
+        # foto gagal tapi klip pendek MASIH hidup (dan bukan kebesaran) -> still drpd buang kandidat
+        if link_ok:
             freeze_at = max(5, min(20, round(clip_dur * fps * 0.25)))
             return {
                 "from_frame": to_frame(start_sec, fps),
