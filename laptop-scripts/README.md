@@ -70,8 +70,40 @@ masing-masing: analyzer V2 ML, browser automation, GUI) pada hari yang sama.
 awal supaya pemanggilan manual saat node SUDAH sehat tak memaksa ketik ulang
 ke sesi yang sedang foreground menjalankan `ping` keepalive.
 
+## Fix 2026-12-03/04 — shortcut Desktop ditimpa Chrome ProfileShortcutManager (yuni/.50)
+
+Insiden: profil yuni (.50) gagal terus-menerus 3/12 sementara balibruntattour/gogobuda sehat.
+**Akar masalah:** Chrome punya `ProfileShortcutManager` sendiri yang "memperbaiki" shortcut Desktop
+tiap kali nama/avatar Google profil itu berubah — kejadian nyata: avatar Profile 10 (yuni) berubah
+2026-12-03 08:25:54, dan 1 detik sebelumnya shortcut `Cloud Shell - yuni.lnk` ditimpa jadi cuma
+`--profile-directory="Profile 10"` (URL + flag CDP debug HILANG). Akibatnya tiap klik shortcut cuma
+membuka tab kosong, `shell_target_ids()` tak pernah cocok, profil mati total.
+
+**Fix:** `run-daily-launch.ps1` kini menegaskan ulang args ketiga shortcut tiap boot (pola sama
+dengan patch `exit_type`), dengan backup otomatis sebelum menimpa.
+
+**Bug kedua yang ketemu SAAT menulis dokumentasi ulang (4/12 malam):** versi pertama fix di atas
+(ditulis pagi 4/12) memakai variabel `$desktop` yang **tak pernah didefinisikan** — `Join-Path $null
+...` di dalam `try{}` jadi exception yang tertangkap diam-diam, guard-nya SELALU no-op tanpa error
+terlihat. Tak ketahuan lewat verifikasi end-to-end sebelumnya karena semua tes dipicu lewat
+`schtasks /run /tn open-cs-<profil>` yang sama sekali tak lewat kode ini. Baru ketahuan saat kode
+dibaca penuh untuk menulis dokumentasi `.md`, lalu divalidasi dengan menjalankan blok-nya terisolasi.
+**Pelajaran:** jalur yang BENAR-BENAR dipicu Task Scheduler (`NodeDaily-Launcher` → file ini) wajib
+diuji terpisah, tak bisa diasumsikan dari uji jalur lain yang "kelihatannya setara".
+
+Sesi yang sama juga menambahkan 4 file yang ternyata belum pernah masuk repo ini meski punya
+Scheduled Task aktif atau dipanggil langsung pipeline: `open-cs.ps1`, `cdp_authorize.py`,
+`ensure-chrome-cdp.ps1`, `upload.py`. Dan menyinkronkan ulang dokumentasi detail (baris-per-baris)
+di `D:\Alur-Script-Cloudshell\dokumentasi\` di laptop — lihat memori Claude
+`project_cloudshell_automation.md` untuk kronologi lengkap.
+
 ## Mengembalikan ke siklus hibernasi lama
 
-`Disable-ScheduledTask` ketiga task di atas, `Enable-ScheduledTask` untuk
-`NodeWake-0600`/`NodeBreak-1400`/`NodeWake2-1505`/`NodeHibernate-2300`, lalu di hub
-hapus prefix `#DIJEDA# ` di crontab (atau `crontab ~/crontab.bak-20260831-manual-mode`).
+**⚠️ Koreksi 2026-12-04:** instruksi di bawah ini SUDAH TAK BISA dijalankan apa adanya — enumerasi
+langsung Task Scheduler 4/12 mengonfirmasi `NodeWake-0600`/`NodeBreak-1400`/`NodeWake2-1505`/
+`NodeHibernate-2300` **tidak terdaftar sama sekali lagi** (bukan cuma Disabled seperti diasumsikan
+saat ditulis — sudah dihapus fisik, entah kapan). Kalau siklus hibernasi lama benar-benar diperlukan
+lagi, keempat task itu harus didaftarkan ulang dari nol, bukan sekadar di-`Enable-ScheduledTask`.
+
+`Disable-ScheduledTask` ketiga task di atas, lalu di hub hapus prefix `#DIJEDA# ` di crontab (atau
+`crontab ~/crontab.bak-20260831-manual-mode`) — bagian hub ini belum diverifikasi ulang 4/12.
