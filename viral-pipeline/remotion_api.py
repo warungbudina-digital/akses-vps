@@ -588,7 +588,10 @@ def _validate_props(obj):
     return None
 
 
-def _validate_scenespec(obj):
+_BROLL_KINDS = ("video", "photo", "still")
+
+
+def _validate_scenespec(obj, total_frames=None):
     """Scene-spec OPSIONAL (lihat src/explainer/SCENESPEC.md) -- dipanggil
     HANYA kalau user mengisi field itu. `scenes` wajib list (boleh kosong),
     tiap elemen wajib from_frame/duration_frames/template/params -- pola
@@ -626,6 +629,32 @@ def _validate_scenespec(obj):
                 return f"chapters[{i}] field wajib hilang: {', '.join(missing)}"
             if not isinstance(c["from_frame"], (int, float)):
                 return f"chapters[{i}].from_frame harus angka, dapat: {type(c['from_frame']).__name__}"
+    # broll OPSIONAL (lihat src/explainer/SCENESPEC.md) -- divalidasi KETAT
+    # (beda dari chapters/scenes yg cuma cek tipe) krn src URL mentah dari
+    # resolver eksternal (viral-pipeline), bukan ditulis tangan spt scenes --
+    # 1 entri rusak/kosong baru ketahuan ~35mnt masuk render GHA kalau tak
+    # dicegat di sini (lihat SCENESPEC.md §B-roll).
+    if "broll" in obj:
+        if not isinstance(obj["broll"], list):
+            return f"field 'broll' harus list, dapat: {type(obj['broll']).__name__}"
+        for i, b in enumerate(obj["broll"]):
+            if not isinstance(b, dict):
+                return f"broll[{i}] harus object, dapat: {type(b).__name__}"
+            missing = [k for k in ("from_frame", "duration_frames", "kind", "src") if k not in b]
+            if missing:
+                return f"broll[{i}] field wajib hilang: {', '.join(missing)}"
+            for k in ("from_frame", "duration_frames"):
+                if not isinstance(b[k], (int, float)) or b[k] < 0:
+                    return f"broll[{i}].{k} harus angka >= 0, dapat: {b[k]!r}"
+            if b["kind"] not in _BROLL_KINDS:
+                return f"broll[{i}].kind harus salah satu dari {_BROLL_KINDS}, dapat: {b['kind']!r}"
+            if not isinstance(b["src"], str) or not b["src"].startswith("https://"):
+                return f"broll[{i}].src harus URL https://, dapat: {b['src']!r}"
+            if b["kind"] == "still" and "freeze_at" in b and not isinstance(b["freeze_at"], (int, float)):
+                return f"broll[{i}].freeze_at harus angka, dapat: {type(b['freeze_at']).__name__}"
+            if total_frames is not None and b["from_frame"] + b["duration_frames"] > total_frames:
+                return (f"broll[{i}] rentang frame ({b['from_frame']}+{b['duration_frames']}) "
+                        f"melampaui total_frames ({total_frames})")
     return None
 
 
@@ -727,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
                 scenespec_obj = json.loads(scenespec_text)
             except json.JSONDecodeError as e:
                 self._send(400, {"ok": False, "error": f"scenespec_json bukan JSON valid: {e}"}); return
-            err = _validate_scenespec(scenespec_obj)
+            err = _validate_scenespec(scenespec_obj, total_frames=props_obj.get("total_frames"))
             if err:
                 self._send(400, {"ok": False, "error": err}); return
 
