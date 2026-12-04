@@ -388,7 +388,13 @@ def _apply_sfx(nid, status):
                "-map", "0:v", "-map", "[aout]",
                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
                "-movflags", "+faststart", muxed_path]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        # timeout skala jumlah input amix -- diukur nyata lokal: 79 cue (job-3
+        # 46-scene) = 50.5dtk dgn -c:v copy. 120dtk tetap (cukup utk job kecil/
+        # synthetic), +2dtk/cue di atas itu biar video long-form macam ini
+        # punya margin asli, bukan cuma lolos di box dev yg mungkin lebih
+        # longgar dari hub produksi.
+        ffmpeg_timeout = max(120, 120 + used * 2)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=ffmpeg_timeout)
         if r.returncode != 0 or not os.path.isfile(muxed_path) or os.path.getsize(muxed_path) == 0:
             log(f"[{jid}] sfx: ffmpeg mux gagal (rc={r.returncode}): {(r.stderr or '').strip()[-500:]}")
             if os.path.isfile(muxed_path):
