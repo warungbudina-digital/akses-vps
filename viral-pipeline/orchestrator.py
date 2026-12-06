@@ -305,11 +305,27 @@ def build_reproduction(job, analysis):
     except Exception as e:
         log(f"  (build_reproduction: gagal tulis IR lokal, dilewati):", repr(e)[:150])
         return None
-    r = sh_safe(["python3", IR_TO_VN, base + ".ir.json", "--out", base], timeout=60)
+    # timeout dulu 60dtk (era ir_to_vn.py murni lokal, nol network). Sejak
+    # rewrite_segments_gemini() ditambah (2026-12-05) -- beberapa panggilan
+    # Gemini sekuensial + sleep(1.5) antar batch -- 60dtk ketat utk video
+    # panjang (394 segmen/10 batch nyata makan 41dtk, batch yg SUKSES lebih
+    # lambat drpd yg gagal-cepat spt diuji). Kalau timeout disini, ir_to_vn.py
+    # DIBUNUH TOTAL -> seluruh reproduksi (bukan cuma rewrite) ikut hilang,
+    # bukan cuma fallback per-batch yg dimaksud desainnya -- jauh lebih mahal
+    # drpd telat 1-2 menit. Naik ke 600dtk spt preseden operasi berat lain
+    # di file ini (restore DB-VPS, pull_from_dbvps).
+    r = sh_safe(["python3", IR_TO_VN, base + ".ir.json", "--out", base], timeout=600)
     if r.returncode != 0:
         log(f"  (ir_to_vn.py gagal utk job {jid}, analisa TETAP tersimpan di DB, cuma bonus reproduksi dilewati):",
             (r.stderr or r.stdout or "").strip()[:250])
         return None
+    # ringkasan rewrite Gemini (stdout ir_to_vn.py) dibuang begitu saja kalau
+    # cuma dicek saat GAGAL -- padahal batch gagal-sebagian itu NORMAL (lihat
+    # project_gemini_rewrite_caption.md) dan operator perlu tahu rasionya
+    # tiap job, bukan cuma pas semua gagal total.
+    gemini_line = next((ln for ln in (r.stdout or "").splitlines() if ln.startswith("gemini rewrite:")), None)
+    if gemini_line:
+        log(f"  {gemini_line}")
     log(f"  reproduksi VN (story-script + blueprint) tersimpan: {outdir}/")
     return outdir
 
