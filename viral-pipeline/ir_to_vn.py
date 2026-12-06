@@ -14,10 +14,73 @@ Output (4 berkas + ringkasan ke stdout):
                              AI kreatif menulis naskah rekam-ulang yang match pesan
                              video sumber. DIHASILKAN OTOMATIS TIAP ANALISA VIDEO.
 
-Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6]
+Sebelum .srt/.story-script ditulis, teks subtitle (whisper, kata-demi-kata
+dari video sumber) DITULIS ULANG via Gemini (gemini_common.py) -- restrukturisasi
+kalimat + bingkai ulang klaim orang-pertama jadi sudut-pandang pihak ketiga
+("menurut video ini..."), BUKAN cuma ganti sinonim. Best-effort: kalau
+~/.config/gemini/credentials.env belum diisi atau API gagal, teks ASLI
+dipakai + WARNING ke stderr (job TAK pernah gagal gara-gara ini). Nonaktifkan
+sementara dgn --no-gemini-rewrite.
+
+Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6] [--no-gemini-rewrite]
 """
-import json, sys, os, argparse
+import json, sys, os, time, argparse
 from collections import Counter
+import gemini_common
+
+GEMINI_GROUP_SIZE = 40  # segmen/panggilan -- kecil cukup, batasi blast-radius 1 grup gagal + respons JSON tetap ringkas
+
+
+def rewrite_segments_gemini(segs):
+    """Tulis ulang field 'text' tiap segmen subtitle via Gemini, IN-PLACE, SEBELUM
+    dipakai build_srt()/build_story_script() -- satu titik suntik, .srt +
+    .story-script.md + referensi srt_file di vn-blueprint.json semua otomatis
+    mewarisi teks yang sudah direvisi (nol duplikasi rewrite di hilir).
+
+    Per KELOMPOK (bukan per-job): kelompok yang gagal (key absen/HTTP error/
+    JSON tak valid/panjang balasan beda) PAKAI TEKS ASLI utk kelompok itu +
+    WARNING stderr, lanjut ke kelompok berikutnya -- nol segmen hilang, nol
+    job gagal gara-gara langkah bantu ini. Balikkan (jumlah_ditulis_ulang,
+    jumlah_tetap_asli) utk dilaporkan ke stdout oleh main()."""
+    idx = [i for i, s in enumerate(segs) if (s.get("text") or "").strip()]
+    if not idx:
+        return 0, 0
+    try:
+        api_key, model = gemini_common.load_key()
+    except Exception as e:
+        print(f"[gemini] rewrite DILEWATI (belum disetup: {e})", file=sys.stderr)
+        return 0, len(idx)
+    done = 0
+    for g0 in range(0, len(idx), GEMINI_GROUP_SIZE):
+        group_idx = idx[g0:g0 + GEMINI_GROUP_SIZE]
+        texts = [segs[i]["text"].strip() for i in group_idx]
+        prompt = (
+            "Kamu editor naskah video. Tulis ULANG tiap baris transkrip berikut "
+            "dengan kata-kata SENDIRI (restrukturisasi kalimat, bukan sekadar "
+            "ganti sinonim) tapi JAGA makna persis sama. Kalau sebuah baris "
+            "memuat klaim orang-pertama milik pembuat video ASLI (mis. 'aku', "
+            "'channel-ku', 'subscribe channel-ku'), ubah jadi sudut pandang "
+            "pihak ketiga (mis. 'menurut video ini...', 'sumber ini menyebut...'). "
+            f"JAGA jumlah baris PERSIS {len(texts)} (satu rewrite per baris input, "
+            "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
+            + json.dumps(texts, ensure_ascii=False)
+        )
+        try:
+            raw = gemini_common.generate(prompt, api_key, model, json_mode=True)
+            rewritten = json.loads(raw)
+            if not isinstance(rewritten, list) or len(rewritten) != len(texts):
+                got = len(rewritten) if isinstance(rewritten, list) else type(rewritten).__name__
+                raise ValueError(f"panjang/format balasan tak cocok ({got} vs {len(texts)})")
+        except Exception as e:
+            print(f"[gemini] kelompok segmen {g0}-{g0+len(texts)} GAGAL ({e}) -- pakai teks asli.", file=sys.stderr)
+            continue
+        for i, new_txt in zip(group_idx, rewritten):
+            if (new_txt or "").strip():
+                segs[i]["text"] = new_txt.strip()
+        done += len(group_idx)
+        if g0 + GEMINI_GROUP_SIZE < len(idx):
+            time.sleep(1.5)  # jaga rate-limit free-tier antar panggilan
+    return done, len(idx) - done
 
 def fmt_ts(t):  # detik -> SRT "HH:MM:SS,mmm"
     if t < 0: t = 0
@@ -234,12 +297,30 @@ def build_story_script(scenes, segs, ph, bp, base):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ir"); ap.add_argument("--out"); ap.add_argument("--min-phase-sec", type=float, default=6.0)
+    ap.add_argument("--no-gemini-rewrite", action="store_true",
+                     help="lewati rewrite Gemini, pakai teks whisper asli (debug/uji cepat)")
     a = ap.parse_args()
     d = json.load(open(a.ir))
     base = a.out or os.path.splitext(a.ir)[0]
 
     scenes = d.get("scene_analysis") or []
     segs   = d.get("subtitle_segments") or []
+    if segs and not a.no_gemini_rewrite:
+        n_ok, n_asli = rewrite_segments_gemini(segs)
+        if n_ok or n_asli:
+            print(f"gemini rewrite: {n_ok} segmen ditulis ulang, {n_asli} tetap teks asli "
+                  f"(cek stderr kalau ada kelompok gagal)")
+        # bug nyata ditemukan 6/12: rewrite cuma hidup di 'd' in-memory proses INI --
+        # ir_to_remotion.py dipanggil orchestrator sbg subprocess TERPISAH, baca ulang
+        # a.ir dari disk, jadi selalu dapat teks asli walau rewrite di atas sukses.
+        # Tulis balik 'd' (sudah termutasi in-place oleh rewrite_segments_gemini) ke
+        # a.ir supaya caption remotion-props.json ikut warisan teks rewrite juga --
+        # genapi niat "satu titik suntik" di docstring rewrite_segments_gemini().
+        try:
+            json.dump(d, open(a.ir, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[gemini] gagal tulis balik {a.ir} dgn teks rewrite ({e}) -- "
+                  f"ir_to_remotion.py akan tetap pakai teks asli.", file=sys.stderr)
     durs   = [dur_of(s) for s in scenes]
     total  = sum(durs)
     ratio_lab, ratio_known = ratio_from_ir(d)
