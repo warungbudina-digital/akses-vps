@@ -16,12 +16,19 @@ video auto-detect -- strukturnya tak cocok model trigger "video baru ->
 auto" yang sama persis. Tetap manual seperti sebelumnya (PUT mediaUrls
 sendiri kalau perlu).
 
-Caption SENGAJA TIDAK di-auto-generate -- kualitas editorial perlu
-manusia, wajib disuplai saat approve (bukan placeholder generik).
+Caption TETAP wajib disuplai manusia saat 'approve' -- keputusan semula
+(kualitas editorial perlu manusia) DIJAGA, tidak diubah. Yang baru:
+'draft-caption' cuma bikinkan DRAF awal via Gemini (gratis, dari
+.story-script.md job terkait) supaya tak mulai dari kosong -- draf itu
+TAK PERNAH otomatis masuk ke 'approve', user wajib baca/edit/tempel
+manual. 'approve' sendiri nol perubahan perilaku.
 
 Subcommand:
   scan                        - cron entrypoint: deteksi+stage+notify
   list                        - tampilkan status semua entri state
+  draft-caption <name> --story <job.story-script.md>
+                               - draf caption via Gemini (BANTUAN SAJA,
+                                 wajib direview sblm dipakai di approve)
   approve <name> <caption>    - update 2 workflow n8n + fire webhook
                                  (DRY-RUN default, --go utk eksekusi nyata)
   skip <name>                 - tandai dilewati (tak dinotif ulang)
@@ -39,6 +46,7 @@ Reuse FAKTA TERVERIFIKASI (jangan tebak ulang):
 """
 import argparse, json, os, subprocess, sys, time
 import urllib.request, urllib.error
+import gemini_common
 
 HOME = os.path.expanduser("~")
 STATE_DIR = f"{HOME}/.config/premiere-pipeline"
@@ -217,6 +225,56 @@ def cmd_skip(args):
     return 0
 
 
+def _read_story_core(story_path):
+    """Ambil bagian 'pesan inti' .story-script.md (lihat build_story_script di
+    ir_to_vn.py) kalau ada -- itu sintesis pesan utama, konteks paling padat
+    buat caption. Else fallback potongan awal file. Dipotong panjangnya,
+    hemat token prompt, cukup konteks buat draf caption pendek."""
+    with open(story_path, encoding="utf-8") as f:
+        text = f.read()
+    i = text.lower().find("pesan inti")
+    return text[i:i + 2000] if i != -1 else text[:3000]
+
+
+def cmd_draft_caption(args):
+    state = load_state()
+    if args.name not in state:
+        print(f"'{args.name}' tak ditemukan di state (jalankan 'scan' dulu, atau cek 'list').")
+        return 1
+    if not os.path.exists(args.story):
+        print(f"story-script tak ketemu: {args.story}")
+        return 1
+    core = _read_story_core(args.story)
+    try:
+        api_key, model = gemini_common.load_key()
+    except Exception as e:
+        print(f"Gemini belum disetup ({e}) -- isi caption manual spt biasa.")
+        return 1
+    prompt = (
+        "Kamu social-media editor akun kompilasi/komentar video viral (BUKAN "
+        "pembuat video asli). Dari ringkasan cerita berikut, tulis DRAF "
+        "caption Instagram/Facebook Reels Bahasa Indonesia: 1-2 kalimat hook "
+        "pembuka menarik, lalu 1 paragraf singkat yang bingkai kontennya "
+        "sebagai 'menurut video/sumber ini...' (sudut pandang pihak ketiga, "
+        "BUKAN klaim 'aku yang bikin ini'), tutup dengan 4-6 hashtag relevan. "
+        "Jangan tiru kalimat sumber kata-demi-kata. Balas HANYA teks caption "
+        "siap pakai, tanpa tanda kutip/markdown/penjelasan lain.\n\n"
+        "--- ringkasan cerita ---\n" + core
+    )
+    try:
+        draft = gemini_common.generate(prompt, api_key, model, json_mode=False)
+    except Exception as e:
+        print(f"Gemini gagal: {e}")
+        return 1
+    print(f"=== Draf caption utk '{args.name}' (Gemini {model}) ===\n")
+    print(draft.strip())
+    print(
+        "\n--- INI DRAF, BUKAN FINAL --- baca/edit dulu, lalu jalankan:\n"
+        f'premiere_pipeline.py approve "{args.name}" "<caption final>" --go'
+    )
+    return 0
+
+
 def cmd_approve(args):
     state = load_state()
     entry = state.get(args.name)
@@ -274,12 +332,16 @@ def main():
     sub.add_parser("list")
     p_skip = sub.add_parser("skip")
     p_skip.add_argument("name")
+    p_draft = sub.add_parser("draft-caption")
+    p_draft.add_argument("name")
+    p_draft.add_argument("--story", required=True, help="path ke <job>.story-script.md")
     p_appr = sub.add_parser("approve")
     p_appr.add_argument("name")
     p_appr.add_argument("caption")
     p_appr.add_argument("--go", action="store_true")
     args = ap.parse_args()
-    fn = {"scan": cmd_scan, "list": cmd_list, "skip": cmd_skip, "approve": cmd_approve}[args.cmd]
+    fn = {"scan": cmd_scan, "list": cmd_list, "skip": cmd_skip,
+          "draft-caption": cmd_draft_caption, "approve": cmd_approve}[args.cmd]
     if args.cmd == "scan":
         # cron tiap 15mnt, tanpa pengawasan -- jangan biarkan exception tak
         # terduga (network/API eksternal apa pun) jadi traceback mentah di
