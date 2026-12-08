@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""tts_api.py — backend inputsrt.html (pipeline.obc-crypto.com).
+
+User tempel isi .srt (atau narasi teks biasa) -> POST /api/tts/preview
+MEMBERSIHKAN teks SAJA (nol panggilan ElevenLabs, nol credit) -> user
+merevisi hasilnya bebas di textarea -> POST /api/tts/jobs/<id>/generate
+mengirim TEKS YANG SUDAH DIREVISI itu -> servis ini: (1) pecah jadi
+chunk per-KELOMPOK KALIMAT TETAP (bukan greedy character-packing --
+lihat group_chunks(), alasan ada di situ), (2) tiap chunk di-cache via
+hash(model+voice+voice_settings+teks) di ~/viral-pipeline/tts-cache/
+PERSISTEN lintas-job (edit kecil di satu kalimat cuma bayar ulang satu
+chunk, bukan seluruh job -- dan kalimat yang PERSIS SAMA lintas job,
+mis. intro/outro berulang, otomatis 0 credit), (3) gabung via ffmpeg
+concat, (4) verifikasi durasi via ffprobe (bukan cuma percaya HTTP 200),
+(5) push ke RN7 /sdcard/Movies/voice-audio-recorder/job-<id>/ (folder
+NYATA yang sudah ada, dipakai user simpan rekaman suara sendiri --
+lihat memory project_elevenlabs_voice_clone_tts.md), reuse
+push_raw_footage.resolve_udid/adb/adb_push, verifikasi ukuran byte.
+
+Beda SENGAJA dari remotion_api.py: mp3 lokal TIDAK dihapus pasca-push
+(video remotion dihapus krn besar, audio TTS kecil & user mau simpan
+dua tempat sekaligus -- pola sama praktik manual job-3 sebelumnya).
+
+Pola arsitektur SAMA PERSIS remotion_api.py/manual_fetch_api.py:
+ThreadingHTTPServer, Bearer token dari
+~/.config/viral-dashboard/credentials.env (SAMA token, jangan bikin
+key baru), bind 172.19.0.1:<PORT> (gateway docker), POST trigger
+threading.Thread background + _busy lock (1 job sekaligus), status
+ditulis file JSON di-poll via GET, _recover_interrupted() saat startup.
+
+Kunci ElevenLabs: ~/.config/elevenlabs/credentials.env
+(ELEVENLABS_API_KEY=...) -- dibaca per-panggilan, di-set None lagi
+sesudahnya, TAK PERNAH dikirim ke frontend.
+
+Env: TTS_API_PORT (default 8101), TTS_API_BIND (default 172.19.0.1).
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import push_raw_footage as prf  # reuse resolve_udid/adb/adb_push -- jangan duplikasi
+
+REPRO_DIR = os.path.expanduser("~/viral-pipeline/reproductions")
+CACHE_DIR = os.path.expanduser("~/viral-pipeline/tts-cache")  # PERSISTEN, lintas-job, bukan scratchpad
+RN7_TARGET_BASE = "/sdcard/Movies/voice-audio-recorder"  # folder NYATA yg sudah ada (bukan Seal/)
+RN7_CONTAINER = "tool-appium-appium-1"
+RN7_IP = "10.66.66.6"
+
+VOICE_ID = "irkXqn9QFrZY8JjJOVDl"  # "warungbudina-voice", klon suara user sendiri
+ELEVENLABS_KEY_FILE = os.path.expanduser("~/.config/elevenlabs/credentials.env")
+VOICE_SETTINGS = {"stability": 0.5, "similarity_boost": 0.8}
+ALLOWED_MODELS = ("eleven_turbo_v2_5", "eleven_flash_v2_5", "eleven_multilingual_v2")
+DEFAULT_MODEL = "eleven_turbo_v2_5"  # keputusan user 2026-12-05 (lihat memory project_elevenlabs_voice_clone_tts.md)
+
+MAX_TEXT_CHARS = 100_000       # sanity cap (bukan limit ElevenLabs -- cegah salah-tempel/abuse)
+GROUP_SIZE = 10                # kalimat/chunk -- lihat group_chunks()
+HARD_CHAR_CAP = 3000           # jaring pengaman per chunk (kalimat ekstra panjang/tanpa titik)
+DISK_FLOOR_MB = 300
+
+BIND = os.getenv("TTS_API_BIND", "172.19.0.1")
+PORT = int(os.getenv("TTS_API_PORT", "8101"))
+TOKEN_FILE = os.path.expanduser("~/.config/viral-dashboard/credentials.env")  # SAMA token, jgn bikin baru
+
+ACTIVE_STATES = {"validating", "generating_chunks", "concatenating", "verifying", "pushing_rn7"}
+
+_lock = threading.Lock()
+_busy = {"job_id": None}
+JOB_ID_RE = re.compile(r"^(?:job-)?([A-Za-z0-9_-]{1,40})$")
+SENT_RE = re.compile(r"(?<=[.!?]) +")
+TAG_RE = re.compile(r"<[^>]+>")
+ASS_TAG_RE = re.compile(r"\{\\[^}]*\}")
+
+
+def log(*a):
+    print("[tts_api]", *a, file=sys.stderr, flush=True)
+
+
+def load_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("DASHBOARD_TOKEN="):
+                    return line.split("=", 1)[1].strip()
+    except FileNotFoundError:
+        pass
+    return None
+
+
+TOKEN = load_token()
+
+
+def load_elevenlabs_key():
+    try:
+        with open(ELEVENLABS_KEY_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("ELEVENLABS_API_KEY="):
+                    return line.split("=", 1)[1].strip()
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _disk_avail_mb(path="/"):
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize // (1024 * 1024)
+
+
+def norm_id(raw):
+    m = JOB_ID_RE.match((raw or "").strip())
+    return m.group(1) if m else None
+
+
+def _job_dir(nid):
+    return os.path.join(REPRO_DIR, f"job-{nid}", "tts")
+
+
+def _status_path(nid):
+    return os.path.join(_job_dir(nid), f"job-{nid}.tts-status.json")
+
+
+def _text_path(nid):
+    return os.path.join(_job_dir(nid), f"job-{nid}.narration.txt")
+
+
+def _final_path(nid):
+    return os.path.join(_job_dir(nid), f"job-{nid}-narration-elevenlabs.mp3")
+
+
+def _read_json(path, default=None):
+    if not os.path.isfile(path):
+        return default
+    try:
+        return json.load(open(path))
+    except Exception:
+        return default
+
+
+def _write_status(nid, status):
+    """Atomic (tmp+os.replace) -- BEDA dari pola remotion_api.py/_write_status
+    yg nulis langsung. Perlu di sini krn cache-hit bikin status ter-update
+    BERKALI-KALI dlm hitungan milidetik (diuji nyata: job full-cache-hit
+    selesai <0.1dtk) -- write langsung kena race nyata dgn GET /status
+    bersamaan (baca file separuh-tertulis -> JSONDecodeError -> _read_json
+    balikin None -> salah dikira 404 'job tak ada'). remotion_api.py aman
+    krn jeda antar-update-nya detik/menit, race-window-nya jauh lebih kecil
+    -- TAPI pola ini lebih benar scr umum, worth dipakai di sini."""
+    os.makedirs(_job_dir(nid), exist_ok=True)
+    status["updated_utc"] = _now()
+    final = _status_path(nid)
+    tmp = final + f".tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(status, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, final)
+
+
+# ---------------------------------------------------------------------------
+# Pembersih teks (.srt ATAU narasi polos) -- lihat docstring modul utk kenapa
+# tiap langkah ada. Dipakai BERSAMA oleh /preview (nol credit) & /generate
+# (dipanggil ulang server-side thd teks yg sudah direvisi user, single source
+# of truth -- JS frontend TAK menduplikasi logika ini).
+# ---------------------------------------------------------------------------
+
+def clean_text(raw_text):
+    warnings = []
+    text = raw_text.replace("﻿", "").replace("\r\n", "\n").replace("\r", "\n")
+
+    if "-->" not in text:
+        # Bukan .srt (sudah narasi polos) -- cuma rapikan tag+spasi, jangan
+        # coba parse blok/timestamp yg memang tak ada.
+        full = TAG_RE.sub("", text)
+        full = ASS_TAG_RE.sub("", full)
+        full = re.sub(r"\s+", " ", full).strip()
+    else:
+        blocks = re.split(r"\n\s*\n", text.strip())
+        cues = []
+        for block in blocks:
+            lines = [l for l in block.split("\n") if l.strip() != ""]
+            while lines and re.match(r"^\d+$", lines[0].strip()):
+                lines = lines[1:]
+            lines = [l for l in lines if "-->" not in l]
+            if not lines:
+                continue
+            cue = " ".join(lines).strip()
+            cue = TAG_RE.sub("", cue)
+            cue = ASS_TAG_RE.sub("", cue)
+            if cue and (not cues or cues[-1] != cue):  # dedupe cue duplikat berturutan (whisper repeat)
+                cues.append(cue)
+        full = re.sub(r"\s+", " ", " ".join(cues)).strip()
+
+    if re.search(r"\b\d{1,2}:\d{2}:\d{2}[,.]?\d{0,3}\b", full):
+        warnings.append("Pola mirip timestamp masih terdeteksi di hasil bersih -- cek manual sebelum generate.")
+    if not full:
+        warnings.append("Hasil bersih KOSONG -- cek input (mungkin bukan .srt valid & bukan teks biasa juga).")
+    return full, warnings
+
+
+def split_sentences(text):
+    parts = SENT_RE.split(text)
+    out = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if len(p) <= 600:
+            out.append(p)
+            continue
+        # Fallback utk kalimat tanpa tanda baca terminal yg kepanjangan
+        # (mis. transkrip whisper run-on) -- split di koma, lalu paksa per ~400 char.
+        sub = re.split(r"(?<=,) +", p)
+        buf = ""
+        for s in sub:
+            if buf and len(buf) + len(s) + 1 > 400:
+                out.append(buf.strip())
+                buf = s
+            else:
+                buf = (buf + " " + s).strip()
+        if buf:
+            out.append(buf.strip())
+    return out
+
+
+def group_chunks(sentences, group_size=GROUP_SIZE, hard_cap=HARD_CHAR_CAP):
+    """Kelompok TETAP per jumlah-kalimat (BUKAN greedy character-packing).
+    Alasan: dgn packing, 1 kata diedit di chunk-1 menggeser SEMUA batas
+    chunk sesudahnya -> hash berubah semua -> bayar ulang SELURUH job.
+    Dgn grouping tetap, revisi di DALAM satu grup (ganti kata/typo) tak
+    menggeser grup lain sama sekali -- cuma grup itu yg bayar ulang.
+    hard_cap tetap jadi jaring pengaman kalau 1 grup kebetulan sangat
+    panjang (sub-split HANYA grup itu, grup lain tak kena dampak)."""
+    chunks = []
+    i = 0
+    while i < len(sentences):
+        group = sentences[i:i + group_size]
+        text = " ".join(group)
+        if len(text) <= hard_cap:
+            chunks.append(text)
+        else:
+            buf, cur_len = [], 0
+            for s in group:
+                if buf and cur_len + len(s) + 1 > hard_cap:
+                    chunks.append(" ".join(buf))
+                    buf, cur_len = [s], len(s)
+                else:
+                    buf.append(s)
+                    cur_len += len(s) + 1
+            if buf:
+                chunks.append(" ".join(buf))
+        i += group_size
+    return chunks
+
+
+def est_credits(char_count, model_id):
+    rate = 0.5 if model_id in ("eleven_turbo_v2_5", "eleven_flash_v2_5") else 1.0
+    return round(char_count * rate)
+
+
+def _chunk_hash(model_id, voice_id, voice_settings, text):
+    h = hashlib.sha256()
+    h.update(model_id.encode())
+    h.update(b"|")
+    h.update(voice_id.encode())
+    h.update(b"|")
+    h.update(json.dumps(voice_settings, sort_keys=True).encode())
+    h.update(b"|")
+    h.update(text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _tts_call(text, model_id, api_key):
+    body = {"text": text, "model_id": model_id, "voice_settings": VOICE_SETTINGS}
+    if model_id in ("eleven_turbo_v2_5", "eleven_flash_v2_5"):
+        body["language_code"] = "id"
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}",
+        data=data, method="POST",
+        headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"})
+    last_err = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read(), None
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode(errors="replace")[:500]
+            last_err = f"HTTP {e.code}: {err_body}"
+            if e.code == 429 and attempt < 2:
+                time.sleep(5)
+                continue
+            break
+        except Exception as e:
+            last_err = repr(e)[:300]
+            break
+    return None, last_err
+
+
+def _run_generate(nid, text, model_id):
+    jid = f"job-{nid}"
+    status = _read_json(_status_path(nid)) or {}
+
+    def fail(stage, message):
+        status.update(state="error", error_stage=stage, message=message)
+        _write_status(nid, status)
+        log(f"[{jid}] ERROR @ {stage}: {message}")
+
+    try:
+        api_key = load_elevenlabs_key()
+        if not api_key:
+            fail("validating", f"ELEVENLABS_API_KEY tak ketemu di {ELEVENLABS_KEY_FILE}.")
+            return
+
+        sentences = split_sentences(text)
+        chunks = group_chunks(sentences)
+        if not chunks:
+            api_key = None
+            fail("validating", "Teks kosong setelah dipecah kalimat -- tak ada yg bisa digenerate.")
+            return
+
+        status.update(state="generating_chunks", error_stage=None, chunks_total=len(chunks),
+                       chunks_done=0, chunks_from_cache=0,
+                       message=f"Menghasilkan suara (0/{len(chunks)})...")
+        _write_status(nid, status)
+
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        job_dir = _job_dir(nid)
+        os.makedirs(job_dir, exist_ok=True)
+
+        chunk_paths = []
+        from_cache = 0
+        for i, chunk_text in enumerate(chunks):
+            h = _chunk_hash(model_id, VOICE_ID, VOICE_SETTINGS, chunk_text)
+            cache_path = os.path.join(CACHE_DIR, h + ".mp3")
+            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
+                from_cache += 1
+            else:
+                audio, err = _tts_call(chunk_text, model_id, api_key)
+                if audio is None:
+                    api_key = None
+                    fail("generating_chunks", f"chunk {i + 1}/{len(chunks)} gagal: {err}")
+                    return
+                with open(cache_path, "wb") as f:
+                    f.write(audio)
+                time.sleep(0.3)  # jeda ringan antar panggilan API nyata saja, bukan cache-hit
+            chunk_paths.append(cache_path)
+            status["chunks_done"] = i + 1
+            status["chunks_from_cache"] = from_cache
+            status["message"] = f"Menghasilkan suara ({i + 1}/{len(chunks)}, {from_cache} dari cache)..."
+            _write_status(nid, status)
+        api_key = None
+
+        status.update(state="concatenating", message="Menggabungkan audio...")
+        _write_status(nid, status)
+        list_path = os.path.join(job_dir, f"{jid}.concat_list.txt")
+        with open(list_path, "w") as f:
+            for p in chunk_paths:
+                f.write(f"file '{p}'\n")
+        final_path = _final_path(nid)
+        r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
+                             "-c", "copy", final_path], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0 or not os.path.isfile(final_path) or os.path.getsize(final_path) == 0:
+            fail("concatenating", f"ffmpeg gagal (rc={r.returncode}): {(r.stderr or '').strip()[-500:]}")
+            return
+
+        status.update(state="verifying", message="Memeriksa hasil audio...")
+        _write_status(nid, status)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                 "-of", "default=noprint_wrappers=1:nokey=1", final_path],
+                                capture_output=True, text=True, timeout=30)
+        try:
+            duration = float((probe.stdout or "0").strip())
+        except ValueError:
+            duration = 0.0
+        if duration <= 1.0:
+            fail("verifying", f"durasi audio final {duration:.1f}dtk -- tampak rusak/kosong, cek chunk mp3 satu-satu.")
+            return
+
+        local_size = os.path.getsize(final_path)
+        status.update(local_mp3_path=final_path, local_size_bytes=local_size, duration_sec=round(duration, 1))
+        status["est_credits"] = est_credits(len(text), model_id)
+        _write_status(nid, status)
+        log(f"[{jid}] audio final: {local_size} bytes, {duration:.1f}dtk, cache {from_cache}/{len(chunks)} chunk")
+
+        _push_to_rn7(nid, status)
+    except Exception as e:
+        fail("unknown", f"exception tak terduga: {e!r}"[:500])
+    finally:
+        with _lock:
+            _busy["job_id"] = None
+
+
+def _push_to_rn7(nid, status):
+    jid = f"job-{nid}"
+    local_path = status.get("local_mp3_path") or _final_path(nid)
+    local_size = status.get("local_size_bytes") or (os.path.getsize(local_path) if os.path.isfile(local_path) else 0)
+
+    status.update(state="pushing_rn7", message="Mengirim audio ke RN7 (adb push)...")
+    _write_status(nid, status)
+
+    udid = prf.resolve_udid(RN7_CONTAINER, RN7_IP)
+    if not udid:
+        status.update(state="paused_rn7_offline",
+                       message=f"Audio sudah jadi & tersimpan di hub ({local_path}) -- RN7 tak terjangkau adb. "
+                               "Klik Retry setelah RN7 online.")
+        _write_status(nid, status)
+        log(f"[{jid}] RN7 offline, mp3 lokal ditahan: {local_path}")
+        return
+
+    target_dir = f"{RN7_TARGET_BASE}/{jid}"
+    prf.adb(RN7_CONTAINER, ["-s", udid, "shell", "mkdir", "-p", target_dir], timeout=15)
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    dest_filename = f"{jid}-narration-{ts}.mp3"
+    dest = f"{target_dir}/{dest_filename}"
+    push_timeout = max(120, int(local_size / (256 * 1024)))
+
+    rc, msg = prf.adb_push(RN7_CONTAINER, udid, local_path, dest, dry_run=False, timeout=push_timeout)
+    if rc != 0:
+        status.update(state="error", error_stage="pushing_rn7", message=f"adb push gagal (rc={rc}): {msg}")
+        _write_status(nid, status)
+        log(f"[{jid}] ERROR push: {msg}")
+        return
+
+    rc2, out2 = prf.adb(RN7_CONTAINER, ["-s", udid, "shell", "stat", "-c", "%s", dest], timeout=30)
+    remote_size = int(out2.strip()) if out2.strip().isdigit() else None
+    if remote_size != local_size:
+        prf.adb(RN7_CONTAINER, ["-s", udid, "shell", "rm", "-f", dest], timeout=30)
+        status.update(state="error", error_stage="pushing_rn7",
+                       message=f"verifikasi gagal: remote {remote_size} byte != lokal {local_size} byte, "
+                               f"file korup di RN7 sudah dihapus. Klik Retry.")
+        _write_status(nid, status)
+        log(f"[{jid}] ERROR verifikasi ukuran: remote={remote_size} lokal={local_size}")
+        return
+
+    status.update(state="done", rn7_path=dest,
+                  message=f"Selesai. {dest_filename} ({local_size // 1024}KB) terkirim ke RN7 "
+                          f"{RN7_TARGET_BASE}/{jid}/. Salinan juga tersimpan di hub.")
+    _write_status(nid, status)
+    log(f"[{jid}] DONE -> {dest}")
+
+
+def _retry(nid):
+    jid = f"job-{nid}"
+    status = _read_json(_status_path(nid))
+    if status is None:
+        return 404, {"ok": False, "error": "belum ada job ini"}
+    text = None
+    if os.path.isfile(_text_path(nid)):
+        text = open(_text_path(nid), encoding="utf-8").read()
+    if not text:
+        return 409, {"ok": False, "error": "teks asli tak ditemukan di disk -- submit generate baru."}
+
+    with _lock:
+        if _busy["job_id"] is not None:
+            return 409, {"ok": False, "error": f"job-{_busy['job_id']} sedang diproses, tunggu."}
+        _busy["job_id"] = nid
+
+    model_id = (status.get("text_meta") or {}).get("model_id") or DEFAULT_MODEL
+
+    def _run():
+        try:
+            _run_generate(nid, text, model_id)
+        finally:
+            with _lock:
+                _busy["job_id"] = None
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return 202, {"ok": True, "message": "Mengulang (chunk yg sudah ter-cache dilewati, tak dibayar ulang)."}
+
+
+def _recover_interrupted():
+    for sf in glob.glob(os.path.join(REPRO_DIR, "job-*", "tts", "job-*.tts-status.json")):
+        st = _read_json(sf)
+        if st and st.get("state") in ACTIVE_STATES:
+            st["state"] = "interrupted"
+            st["message"] = "Service tts-api restart di tengah proses -- klik Retry utk melanjutkan."
+            json.dump(st, open(sf, "w"), ensure_ascii=False, indent=2)
+            log("recover: tandai interrupted ->", sf)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth_ok(self):
+        if not TOKEN:
+            return False
+        return self.headers.get("Authorization", "") == f"Bearer {TOKEN}"
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length) if length else b""
+        return json.loads(raw or b"{}")
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/tts/health":
+            self._send(200, {"ok": True})
+            return
+        if not self._auth_ok():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        m = re.match(r"^/api/tts/jobs/([^/]+)/status$", path)
+        if m:
+            nid = norm_id(m.group(1))
+            if not nid:
+                self._send(400, {"ok": False, "error": "Job ID tak valid"})
+                return
+            status = _read_json(_status_path(nid))
+            if status is None:
+                self._send(404, {"ok": False, "error": "belum ada job utk id ini"})
+                return
+            self._send(200, {"ok": True, "status": status})
+            return
+        self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        if not self._auth_ok():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        path = self.path.split("?")[0]
+
+        if path == "/api/tts/preview":
+            try:
+                data = self._read_json_body()
+            except Exception:
+                self._send(400, {"ok": False, "error": "body bukan JSON valid"})
+                return
+            raw_text = data.get("raw_text")
+            if not raw_text or not isinstance(raw_text, str):
+                self._send(400, {"ok": False, "error": "field 'raw_text' kosong/hilang"})
+                return
+            if len(raw_text) > MAX_TEXT_CHARS * 3:  # mentah blm dibersihkan, longgarkan cap
+                self._send(413, {"ok": False, "error": f"input mentah terlalu besar (>{MAX_TEXT_CHARS * 3} char)"})
+                return
+            cleaned, warnings = clean_text(raw_text)
+            char_count = len(cleaned)
+            chunk_count = len(group_chunks(split_sentences(cleaned))) if cleaned else 0
+            self._send(200, {
+                "ok": True, "cleaned_text": cleaned, "warnings": warnings,
+                "char_count": char_count, "chunk_count": chunk_count,
+                "est_credits_turbo": est_credits(char_count, "eleven_turbo_v2_5"),
+                "est_credits_multilingual_v2": est_credits(char_count, "eleven_multilingual_v2"),
+            })
+            return
+
+        m = re.match(r"^/api/tts/jobs/([^/]+)/retry$", path)
+        if m:
+            nid = norm_id(m.group(1))
+            if not nid:
+                self._send(400, {"ok": False, "error": "Job ID tak valid"})
+                return
+            code, obj = _retry(nid)
+            self._send(code, obj)
+            return
+
+        m = re.match(r"^/api/tts/jobs/([^/]+)/generate$", path)
+        if not m:
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        nid = norm_id(m.group(1))
+        if not nid:
+            self._send(400, {"ok": False, "error": "Job ID tak valid (alfanumerik/dash/underscore, maks 40 karakter)"})
+            return
+
+        try:
+            data = self._read_json_body()
+        except Exception:
+            self._send(400, {"ok": False, "error": "body bukan JSON valid"})
+            return
+
+        text = data.get("text")
+        if not text or not isinstance(text, str):
+            self._send(400, {"ok": False, "error": "field 'text' kosong/hilang"})
+            return
+        text = text.strip()
+        if not text:
+            self._send(400, {"ok": False, "error": "teks kosong setelah di-strip"})
+            return
+        if len(text) > MAX_TEXT_CHARS:
+            self._send(413, {"ok": False, "error": f"teks {len(text)} karakter, melebihi batas aman {MAX_TEXT_CHARS}"})
+            return
+
+        model_id = (data.get("model_id") or DEFAULT_MODEL).strip()
+        if model_id not in ALLOWED_MODELS:
+            self._send(400, {"ok": False, "error": f"model_id tak valid, harus salah satu: {ALLOWED_MODELS}"})
+            return
+
+        with _lock:
+            if _busy["job_id"] is not None:
+                self._send(409, {"ok": False, "error": f"job-{_busy['job_id']} sedang diproses, tunggu."})
+                return
+            _busy["job_id"] = nid
+
+        avail = _disk_avail_mb()
+        if avail < DISK_FLOOR_MB:
+            with _lock:
+                _busy["job_id"] = None
+            self._send(507, {"ok": False, "error": f"disk hub tersisa {avail}MB, di bawah floor {DISK_FLOOR_MB}MB"})
+            return
+
+        os.makedirs(_job_dir(nid), exist_ok=True)
+        with open(_text_path(nid), "w", encoding="utf-8") as f:
+            f.write(text)
+
+        char_count = len(text)
+        sentences = split_sentences(text)
+        chunks = group_chunks(sentences)
+        text_meta = {"char_count": char_count, "model_id": model_id, "chunk_count": len(chunks)}
+        status = {"job_id": f"job-{nid}", "state": "validating", "error_stage": None,
+                   "message": "Memulai...", "started_utc": _now(), "text_meta": text_meta,
+                   "est_credits": est_credits(char_count, model_id),
+                   "chunks_total": len(chunks), "chunks_done": 0, "chunks_from_cache": 0,
+                   "local_mp3_path": None, "local_size_bytes": None, "rn7_path": None}
+        _write_status(nid, status)
+
+        t = threading.Thread(target=_run_generate, args=(nid, text, model_id), daemon=True)
+        t.start()
+        self._send(202, {"ok": True, "status_url": f"/api/tts/jobs/{nid}/status"})
+
+    def log_message(self, fmt, *args):
+        pass  # pakai log() sendiri, jangan dobel access-log bawaan
+
+
+def main():
+    if not TOKEN:
+        sys.exit(f"DASHBOARD_TOKEN tak ketemu di {TOKEN_FILE} -- buat file berisi baris 'DASHBOARD_TOKEN=<acak>' (mode 600)")
+    _recover_interrupted()
+    srv = ThreadingHTTPServer((BIND, PORT), Handler)
+    log(f"listen {BIND}:{PORT}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

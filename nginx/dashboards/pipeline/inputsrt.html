@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Generate Narasi TTS — viral pipeline</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --border:#2a2f3a; --text:#e6e8eb; --muted:#9aa3af;
+          --accent:#4f8cff; --ok:#3ecf8e; --err:#ff5d5d; --warn:#f5a623; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:720px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:16px 0 6px; }
+  input[type=text], input[type=password], textarea, select {
+    width:100%; padding:10px 12px; background:var(--card); border:1px solid var(--border);
+    border-radius:8px; color:var(--text); font-size:15px; font-family:inherit;
+  }
+  textarea { resize:vertical; min-height:60px; }
+  textarea#rawSrt { min-height:160px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  textarea#cleanedText { min-height:220px; }
+  .row { display:flex; gap:10px; }
+  .row > * { flex:1; }
+  button { margin-top:14px; width:100%; padding:12px; border:none; border-radius:8px;
+    background:var(--accent); color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button.secondary { background:var(--card); border:1px solid var(--border); color:var(--text); }
+  button:disabled { opacity:.5; cursor:default; }
+  #msg { margin-top:14px; font-size:14px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; }
+  #msg.ok { display:block; background:rgba(62,207,142,.12); color:var(--ok); border:1px solid rgba(62,207,142,.3); }
+  #msg.err { display:block; background:rgba(255,93,93,.12); color:var(--err); border:1px solid rgba(255,93,93,.3); }
+  #msg.warn { display:block; background:rgba(245,166,35,.12); color:var(--warn); border:1px solid rgba(245,166,35,.3); }
+  #msg.info { display:block; background:rgba(79,140,255,.1); color:var(--accent); border:1px solid rgba(79,140,255,.3); }
+  #stats { margin-top:10px; font-size:13px; color:var(--muted); display:none; }
+  #stats b { color:var(--text); }
+  #stats .credit-ok { color:var(--ok); }
+  #warnBox { margin-top:8px; font-size:13px; color:var(--warn); display:none; white-space:pre-wrap; }
+  details { margin-top:28px; color:var(--muted); font-size:13px; }
+  a { color:var(--accent); }
+  code { background:var(--card); padding:1px 5px; border-radius:4px; }
+  .section { border-top:1px solid var(--border); margin-top:24px; padding-top:18px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Generate Narasi TTS (ElevenLabs)</h1>
+  <p class="sub">Tempel isi <code>.srt</code> (atau narasi polos) -- dibersihkan dulu di server (nol credit), lalu REVISI bebas di kotak kedua sebelum generate. Output otomatis terkirim ke RN7 <code>/sdcard/Movies/voice-audio-recorder/job-&lt;id&gt;/</code> (folder suara yang sudah ada), salinan juga tersimpan di hub.</p>
+
+  <label for="jobId">Job ID</label>
+  <input type="text" id="jobId" placeholder="3 (atau job-3)" autocomplete="off">
+
+  <label for="rawSrt">Tempel isi .srt mentah (atau narasi polos)</label>
+  <textarea id="rawSrt" placeholder="1
+00:00:00,000 --> 00:00:02,000
+Teks subtitle di sini..."></textarea>
+  <button type="button" id="cleanBtn" class="secondary">Bersihkan jadi narasi (nol credit)</button>
+  <div id="warnBox"></div>
+
+  <div class="section">
+    <label for="cleanedText">Narasi (hasil bersih -- REVISI bebas sebelum generate)</label>
+    <textarea id="cleanedText" placeholder="Hasil pembersihan muncul di sini setelah klik tombol di atas. Anda bisa edit langsung di sini juga."></textarea>
+    <div id="stats"></div>
+
+    <label for="modelSel">Model suara</label>
+    <select id="modelSel">
+      <option value="eleven_turbo_v2_5" selected>Turbo v2.5 (hemat, 0.5x credit/karakter -- default)</option>
+      <option value="eleven_flash_v2_5">Flash v2.5 (hemat, 0.5x credit/karakter)</option>
+      <option value="eleven_multilingual_v2">Multilingual v2 (kualitas maksimal, 1x credit/karakter)</option>
+    </select>
+
+    <button type="button" id="genBtn">Generate &amp; kirim ke RN7</button>
+  </div>
+
+  <div id="msg"></div>
+  <button type="button" id="retryBtn" class="secondary" style="display:none;">Retry</button>
+
+  <details>
+    <summary>Token akses</summary>
+    <label for="token">Bearer token (disimpan di browser ini saja, sama dengan halaman lain)</label>
+    <input type="password" id="token" placeholder="tempel token sekali, lalu tersimpan">
+  </details>
+
+  <p class="sub" style="margin-top:28px;">Lihat antrean &amp; hasil: <a href="/">dashboard</a> &middot; <a href="/input.html">input URL baru</a> &middot; <a href="/manual-fetch.html">manual-fetch footage</a> &middot; <a href="/input_remotion.html">render Remotion</a></p>
+</div>
+
+<script>
+(function () {
+  var TOKEN_KEY = "viral_dashboard_token";
+  var LAST_JOB_KEY = "viral_tts_last_job";
+  var tokenEl = document.getElementById("token");
+  var jobIdEl = document.getElementById("jobId");
+  var rawEl = document.getElementById("rawSrt");
+  var cleanedEl = document.getElementById("cleanedText");
+  var modelEl = document.getElementById("modelSel");
+  var cleanBtn = document.getElementById("cleanBtn");
+  var genBtn = document.getElementById("genBtn");
+  var retryBtn = document.getElementById("retryBtn");
+  var msg = document.getElementById("msg");
+  var stats = document.getElementById("stats");
+  var warnBox = document.getElementById("warnBox");
+  var pollTimer = null;
+
+  try { tokenEl.value = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+  try {
+    var lastJob = localStorage.getItem(LAST_JOB_KEY);
+    if (lastJob) jobIdEl.value = lastJob;
+  } catch (e) {}
+
+  function showMsg(text, cls) {
+    msg.textContent = text;
+    msg.className = cls;
+    msg.style.display = "block";
+  }
+
+  function authHeaders(extra) {
+    var h = { "Authorization": "Bearer " + tokenEl.value.trim() };
+    if (extra) for (var k in extra) h[k] = extra[k];
+    return h;
+  }
+
+  function renderStats(charCount, chunkCount, estTurbo, estML, model) {
+    var est = (model === "eleven_multilingual_v2") ? estML : estTurbo;
+    stats.innerHTML = "";
+    stats.style.display = "block";
+    var parts = [
+      charCount + " karakter", chunkCount + " chunk",
+      "~" + est + " credit (model terpilih)",
+      "(Turbo ~" + estTurbo + " / Multilingual v2 ~" + estML + ")"
+    ];
+    stats.textContent = parts.join(" · ");
+  }
+
+  cleanBtn.addEventListener("click", function () {
+    var raw = rawEl.value;
+    if (!raw.trim()) { showMsg("Tempel isi .srt atau narasi dulu.", "err"); return; }
+    if (!tokenEl.value.trim()) { showMsg("Isi token akses dulu (lihat bagian \"Token akses\").", "err"); return; }
+    try { localStorage.setItem(TOKEN_KEY, tokenEl.value.trim()); } catch (e) {}
+    cleanBtn.disabled = true; cleanBtn.textContent = "Membersihkan...";
+    fetch("/api/tts/preview", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ raw_text: raw })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol credit)";
+        if (res.status === 200 && res.body.ok) {
+          cleanedEl.value = res.body.cleaned_text;
+          renderStats(res.body.char_count, res.body.chunk_count, res.body.est_credits_turbo,
+                      res.body.est_credits_multilingual_v2, modelEl.value);
+          if (res.body.warnings && res.body.warnings.length) {
+            warnBox.textContent = "⚠ " + res.body.warnings.join("\n⚠ ");
+            warnBox.style.display = "block";
+          } else {
+            warnBox.style.display = "none";
+          }
+          msg.style.display = "none";
+        } else if (res.status === 401) {
+          showMsg("Token salah/belum diisi.", "err");
+        } else {
+          showMsg((res.body && res.body.error) || "Gagal membersihkan teks.", "err");
+        }
+      })
+      .catch(function (e) {
+        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol credit)";
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+
+  cleanedEl.addEventListener("input", function () {
+    // Estimasi credit ringan di klien (karakter saja) tiap kali user revisi --
+    // angka pasti (jumlah chunk) baru dari server saat klik "Bersihkan" lagi.
+    if (stats.style.display !== "block") return;
+    var n = cleanedEl.value.length;
+    var turbo = Math.round(n * 0.5), ml = n;
+    var est = (modelEl.value === "eleven_multilingual_v2") ? ml : turbo;
+    stats.textContent = n + " karakter (setelah revisi) · ~" + est + " credit (model terpilih) · (Turbo ~" + turbo + " / Multilingual v2 ~" + ml + ")";
+  });
+  modelEl.addEventListener("change", function () {
+    cleanedEl.dispatchEvent(new Event("input"));
+  });
+
+  var STAGE_LABEL = {
+    validating: "Memvalidasi...",
+    generating_chunks: "Menghasilkan suara...",
+    concatenating: "Menggabungkan audio...",
+    verifying: "Memeriksa hasil audio...",
+    pushing_rn7: "Mengirim ke RN7 via adb...",
+    done: "Selesai",
+    paused_rn7_offline: "RN7 tak terjangkau, audio tersimpan sementara",
+    interrupted: "Service sempat restart di tengah proses",
+    error: "Gagal"
+  };
+
+  function renderStatus(st) {
+    var label = STAGE_LABEL[st.state] || st.state;
+    var text = label + "\n" + (st.message || "");
+    if (st.chunks_total) text = label + " (" + st.chunks_done + "/" + st.chunks_total +
+      (st.chunks_from_cache ? ", " + st.chunks_from_cache + " dari cache" : "") + ")\n" + (st.message || "");
+    var cls = "info";
+    if (st.state === "done") cls = "ok";
+    else if (st.state === "error") cls = "err";
+    else if (st.state === "paused_rn7_offline" || st.state === "interrupted") cls = "warn";
+    showMsg(text, cls);
+
+    var showRetry = st.state === "paused_rn7_offline" || st.state === "interrupted" ||
+      (st.state === "error" && st.error_stage === "pushing_rn7");
+    retryBtn.style.display = showRetry ? "block" : "none";
+
+    var stillRunning = (st.state === "validating" || st.state === "generating_chunks" ||
+      st.state === "concatenating" || st.state === "verifying" || st.state === "pushing_rn7");
+    if (!stillRunning && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      genBtn.disabled = false;
+      genBtn.textContent = "Generate & kirim ke RN7";
+    }
+  }
+
+  function poll(jobId) {
+    fetch("/api/tts/jobs/" + encodeURIComponent(jobId) + "/status", { headers: authHeaders() })
+      .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (res.status === 200 && res.body.ok) renderStatus(res.body.status);
+      }).catch(function () {});
+  }
+
+  function startPoll(jobId) {
+    if (pollTimer) clearInterval(pollTimer);
+    poll(jobId);
+    pollTimer = setInterval(function () { poll(jobId); }, 4000);
+  }
+
+  genBtn.addEventListener("click", function () {
+    var jobId = jobIdEl.value.trim();
+    var text = cleanedEl.value.trim();
+    msg.className = ""; msg.style.display = "none";
+    retryBtn.style.display = "none";
+
+    if (!jobId) { showMsg("Isi Job ID dulu.", "err"); return; }
+    if (!text) { showMsg("Narasi masih kosong -- klik \"Bersihkan\" dulu atau isi manual.", "err"); return; }
+    if (!tokenEl.value.trim()) { showMsg("Isi token akses dulu.", "err"); return; }
+    try { localStorage.setItem(TOKEN_KEY, tokenEl.value.trim()); } catch (e) {}
+    try { localStorage.setItem(LAST_JOB_KEY, jobId); } catch (e) {}
+
+    genBtn.disabled = true; genBtn.textContent = "Mengirim...";
+    fetch("/api/tts/jobs/" + encodeURIComponent(jobId) + "/generate", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ text: text, model_id: modelEl.value })
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        if (res.status === 202 && res.body.ok) {
+          showMsg("Diterima, mulai generate...", "info");
+          startPoll(jobId);
+        } else {
+          genBtn.disabled = false; genBtn.textContent = "Generate & kirim ke RN7";
+          if (res.status === 401) showMsg("Token salah/belum diisi.", "err");
+          else showMsg((res.body && res.body.error) || "Gagal (tak diketahui).", "err");
+        }
+      })
+      .catch(function (e) {
+        genBtn.disabled = false; genBtn.textContent = "Generate & kirim ke RN7";
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+
+  retryBtn.addEventListener("click", function () {
+    var jobId = jobIdEl.value.trim();
+    if (!jobId || !tokenEl.value.trim()) return;
+    retryBtn.disabled = true;
+    fetch("/api/tts/jobs/" + encodeURIComponent(jobId) + "/retry", { method: "POST", headers: authHeaders() })
+      .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        retryBtn.disabled = false;
+        if ((res.status === 200 || res.status === 202) && res.body.ok) {
+          showMsg(res.body.message || "Mengulang...", "info");
+          genBtn.disabled = true; genBtn.textContent = "Generate & kirim ke RN7";
+          startPoll(jobId);
+        } else {
+          showMsg((res.body && res.body.error) || "Gagal retry.", "err");
+        }
+      })
+      .catch(function (e) {
+        retryBtn.disabled = false;
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+})();
+</script>
+</body>
+</html>
