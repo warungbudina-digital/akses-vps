@@ -217,3 +217,24 @@ _deploy_gogobuda_gui_impl() {
   echo ".61 GUI bring-up GAGAL."
   return 1
 }
+
+# ---------------------------------------------------------------------
+# deploy_gogobuda_burp — pasang+jalankan Burp Suite Community di dalam
+# container gui-chromium .61 (TERPISAH dari deploy_gogobuda_gui, lock
+# sendiri, non-fatal thd GUI/relay inti). Lihat repo
+# burp-suite-cloudshell-autodeploy. Ditambahkan via apply-burp-cron.sh.
+# ---------------------------------------------------------------------
+deploy_gogobuda_burp() { _locked_deploy gogobuda_burp _deploy_gogobuda_burp_impl; }
+_deploy_gogobuda_burp_impl() {
+  local host="gogobuda65@10.66.66.61"
+  if ! reachable_cs "$host"; then
+    echo ".61 (gogobuda-burp) belum reachable."
+    return 1
+  fi
+  if bash "/home/warungbudina/burp-suite-cloudshell-autodeploy/bring-up-burp-61.sh"; then
+    echo ".61 Burp bring-up OK."
+    return 0
+  fi
+  echo ".61 Burp bring-up GAGAL (non-fatal, GUI/relay inti tak terpengaruh)."
+  return 1
+}

@@ -42,5 +42,6 @@ run_and_log deploy_balibruntattour
 # fungsinya sendiri sudah dihapus dari lib-cs-deploy.sh (TikTok dibuang total
 # dari pipeline riset tren). deploy_gogobuda_gui TAK terpengaruh, tetap jalan.
 run_and_log deploy_gogobuda_gui
+run_and_log deploy_gogobuda_burp
 
 log "cs-auto-deploy selesai."
