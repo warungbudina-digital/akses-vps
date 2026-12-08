@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TikTok OAuth — Clipper gogobud</title>
+<style>
+:root{--bg:#0b1020;--card:#141a33;--fg:#e8ecf8;--mut:#9aa6c7;--acc:#2dd4ff;--ok:#34d399;--err:#f87171}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:680px;margin:0 auto;padding:48px 20px}
+h1{font-size:1.5rem}.card{background:var(--card);border-radius:14px;padding:22px 24px;margin-top:16px}
+code{display:block;background:#0b1020;border:1px solid #2a3356;border-radius:8px;padding:12px;margin:8px 0;word-break:break-all;color:var(--acc)}
+.mut{color:var(--mut)}.ok{color:var(--ok)}.err{color:var(--err)}
+button{background:var(--acc);border:0;border-radius:8px;padding:10px 16px;font-weight:600;cursor:pointer;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Otorisasi TikTok — Clipper gogobud</h1>
+<div class="card" id="box"><p class="mut">Memproses…</p></div>
+</div>
+<script>
+(function(){
+  var p=new URLSearchParams(location.search);
+  var code=p.get('code'), state=p.get('state'), err=p.get('error'), desc=p.get('error_description');
+  var box=document.getElementById('box');
+  if(err){
+    box.innerHTML='<p class="err">Otorisasi gagal: '+err+'</p><p class="mut">'+(desc||'')+'</p>';
+    return;
+  }
+  if(code){
+    box.innerHTML='<p class="ok">Otorisasi berhasil ✓</p>'+
+      '<p class="mut">Salin kode di bawah dan kirim ke asisten untuk ditukar jadi token:</p>'+
+      '<code id="c">'+code+'</code>'+
+      (state?'<p class="mut">state:</p><code>'+state+'</code>':'')+
+      '<button onclick="navigator.clipboard.writeText(document.getElementById(\'c\').innerText);this.innerText=\'Tersalin ✓\'">Salin kode</button>'+
+      '<p class="mut" style="margin-top:14px">Kode ini berlaku singkat — segera kirim.</p>';
+  } else {
+    box.innerHTML='<p class="mut">Halaman redirect OAuth TikTok untuk aplikasi Clipper gogobud Publisher. Buka halaman ini melalui alur otorisasi TikTok.</p>';
+  }
+})();
+</script>
+</body>
+</html>

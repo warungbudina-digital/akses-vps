@@ -56,6 +56,9 @@ viral-pipeline/reproductions/
 # Cache SFX Freesound GLOBAL lintas-job (sfx_fetch.py, v4) -- file mp3 +
 # manifest.json hasil fetch runtime, bukan kode.
 viral-pipeline/sfx-cache/
+# Cache TTS ElevenLabs per-chunk GLOBAL lintas-job (tts_api.py) -- file mp3
+# hasil generate runtime, bukan kode.
+viral-pipeline/tts-cache/
 # fb-page-editor: values*.json (state LIVE isian form, ditulis dashboard_api.py
 # runtime -- bukan kode, cuma values.example.json sbg template yg di-track),
 # uploads/ (foto profil diupload user), screenshots/ (artefak debug otomasi
@@ -75,6 +78,9 @@ backup/remotion-gha-test/
 # nginx/dashboards/ig-media/vn-export-test.mp4: artefak uji coba (20MB),
 # bukan source.
 nginx/dashboards/ig-media/vn-export-test.mp4
+# nginx/dashboards/ig-media/job-10-reel.mp4: video staged utk publish IG/
+# TikTok (484MB), bukan source.
+nginx/dashboards/ig-media/job-10-reel.mp4
 
 # Go
 *.exe
