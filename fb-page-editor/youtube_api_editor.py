@@ -79,6 +79,73 @@ def get_channel():
     return items[0], None
 
 
+def upload_video(video_path, title, description, tags=None, privacy_status="private",
+                  category_id="22"):
+    """(2026-12-07) Resumable upload videos.insert -- TANPA google-api-python-client
+    (tak terpasang di hub, no pip), murni urllib spt sisa modul ini. Upload SATU PUT
+    penuh (baca file ke memori, bukan chunked beneran) -- cukup buat file ~500MB khas
+    job remotion ini; kalau network putus di tengah, --upload diulang dari nol (initiate
+    baru), BUKAN resume byte-range (itu kompleksitas tak perlu utk skala ini).
+
+    privacy_status DEFAULT 'private' (STAGED, cocok pola premiere_pipeline.py scan->
+    stage->approve) -- caller (social_publish_youtube.py) yg naikkan ke 'public' lewat
+    set_privacy() SETELAH approve manual, bukan modul ini yg putuskan kapan publik."""
+    access_token = _fresh_access_token()
+    size = os.path.getsize(video_path)
+
+    snippet = {"title": title, "description": description, "categoryId": category_id}
+    if tags:
+        snippet["tags"] = tags
+    meta = json.dumps({"snippet": snippet, "status": {"privacyStatus": privacy_status}}).encode()
+
+    init_req = urllib.request.Request(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        data=meta, method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": "video/mp4",
+            "X-Upload-Content-Length": str(size),
+        },
+    )
+    try:
+        with urllib.request.urlopen(init_req, timeout=30) as resp:
+            upload_url = resp.headers.get("Location")
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"initiate gagal (rc={e.code}): {e.read().decode()[:500]}"}
+    if not upload_url:
+        return {"ok": False, "error": "initiate sukses tapi header Location kosong"}
+
+    with open(video_path, "rb") as f:
+        video_bytes = f.read()
+    put_req = urllib.request.Request(
+        upload_url, data=video_bytes, method="PUT",
+        headers={"Content-Type": "video/mp4", "Content-Length": str(size)},
+    )
+    try:
+        with urllib.request.urlopen(put_req, timeout=1800) as resp:
+            result = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": f"upload byte gagal (rc={e.code}): {e.read().decode()[:500]}"}
+    return {"ok": True, "video_id": result["id"], "result": result}
+
+
+def set_privacy(video_id, privacy_status):
+    """Langkah 'approve' -- PATCH privacyStatus video yg SUDAH di-upload sbg
+    'private' (lihat upload_video). Tak sentuh field lain (title/description
+    tak dikirim ulang)."""
+    access_token = _fresh_access_token()
+    body = json.dumps({"id": video_id, "status": {"privacyStatus": privacy_status}}).encode()
+    ok, res = _api(
+        "PUT",
+        "https://www.googleapis.com/youtube/v3/videos?part=status",
+        access_token, body=body, content_type="application/json",
+    )
+    if not ok:
+        return {"ok": False, "error": res}
+    return {"ok": True, "result": res}
+
+
 def update_branding(description=None, banner_path=None, keywords=None, country=None):
     """Terapkan perubahan nyata ke YouTube. Title TIDAK PERNAH dikirim (lihat
     docstring modul -- itu pembatasan permanen Google, bukan pilihan desain).
