@@ -220,6 +220,21 @@ def _shot_direction(is_hook, is_penutup, p, scenes_in_phase, bl):
         parts.append("syuting di tempat terang/siang hari")
     return "; ".join(parts) + "."
 
+def _highlighted_in_phase(scenes_in_phase):
+    """Kata visual menonjol (CLIP, analyzer semantic.best_matching_word) per scene
+    di fase ini -- SARAN, bukan keputusan pasti (confidence TAK bisa pisahkan
+    bersih kata abstrak yg kebetulan menang dari kata yg benar relevan, lihat
+    GOTCHA terukur di memory project_viral_analyzer). Ditampilkan TERPISAH dari
+    _subs_in_range()/narasi Gemini-rewrite (BUKAN inline-bold di dalamnya) krn
+    kata aslinya (dihitung analyzer thd transkrip whisper SEBELUM rewrite) sering
+    TAK lagi muncul verbatim di teks hasil tulis-ulang Gemini -- bold-inline akan
+    diam2 gagal cocok di banyak kasus."""
+    hits = [(s.get("start", 0) or 0, s.get("end", 0) or 0, s["highlighted_word"], s.get("highlighted_word_conf") or 0)
+            for s in scenes_in_phase if s.get("highlighted_word")]
+    if not hits:
+        return None
+    return ", ".join(f'"{w}" ({st:.1f}-{en:.1f}s, conf {c:.2f})' for st, en, w, c in hits)
+
 def _core_message(bp, ph, segs):
     all_text = " ".join(s.get("text", "") for s in segs if s.get("text", "").strip())
     cta_words = ["komen", "follow", "like", "share", "subscribe", "dm", "save",
@@ -290,6 +305,9 @@ def build_story_script(scenes, segs, ph, bp, base):
         r.append(f"**Kondisi cahaya:** {_lighting_desc(bl, cl, tl)}.\n")
         r.append(f"**Framing:** {_framing_desc(scenes_in_phase)}.\n")
         r.append(f"**Teks/dialog di segmen ini:** {sub_txt}\n")
+        hl = _highlighted_in_phase(scenes_in_phase)
+        if hl:
+            r.append(f"**Kata visual menonjol (saran CLIP thd transkrip asli, bukan keputusan pasti):** {hl}\n")
         if strong_here:
             r.append(f"**⚡ Titik hook kuat** di detik {strong_here} — momen yang PALING menahan perhatian, "
                      f"jangan lewatkan saat rekam ulang (ekspresi/aksi harus tegas di sini).\n")
@@ -389,6 +407,11 @@ def main():
             "i": idx, "start": round(s.get("start", 0), 2), "end": round(s.get("end", 0), 2),
             "dur": round(s.get("duration", 0), 2),
             "zoom": zoom, "adjust": _adjust_from_lighting(s.get("lighting")),
+            # CLIP kata-subtitle-vs-frame (SARAN bukan keputusan, lihat GOTCHA
+            # confidence di memory project_viral_analyzer -- tak bisa pisahkan
+            # bersih kata abstrak kebetulan menang dari kata benar relevan).
+            "highlighted_word": s.get("highlighted_word"),
+            "highlighted_word_conf": s.get("highlighted_word_conf"),
         })
     n_seg_zoom = sum(1 for x in segments if x["zoom"])
     n_seg_adj = sum(1 for x in segments if x["adjust"])
