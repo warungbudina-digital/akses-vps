@@ -24,11 +24,24 @@ sementara dgn --no-gemini-rewrite.
 
 Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6] [--no-gemini-rewrite]
 """
-import json, sys, os, time, argparse
+import json, sys, os, time, argparse, re, shlex, subprocess
 from collections import Counter
 import gemini_common
 
 GEMINI_GROUP_SIZE = 40  # segmen/panggilan -- kecil cukup, batasi blast-radius 1 grup gagal + respons JSON tetap ringkas
+
+# rescore_keywords() -- lihat fungsi di bawah. Konstanta SAMA dgn orchestrator.py
+# (duplikasi sengaja, skrip ini dipanggil orchestrator SEBAGAI subprocess
+# terpisah -- bukan import -- jadi tak ada 1 titik sumber utk konstanta kecil
+# ini; kalau C50/ANALYZER berubah, update DUA tempat).
+C50_SOCK = "/tmp/c50.sock"
+C50 = "warungbudina@10.66.66.50"
+ANALYZER = "http://127.0.0.1:9021"
+# diukur empiris 2026-12-09 (video sintetis 3-scene): ~2.7dtk/scene -- budget
+# ini < separuh batas subprocess ir_to_vn.py (600dtk, lihat orchestrator.py
+# build_reproduction()) spy Gemini rewrite + tulis file msh kebagian waktu
+# kalau rescore lambat/.50 sibuk, BUKAN menghabiskan seluruh anggaran.
+RESCORE_TIMEOUT = 300
 
 
 def rewrite_segments_gemini(segs):
@@ -81,6 +94,36 @@ def rewrite_segments_gemini(segs):
         if g0 + GEMINI_GROUP_SIZE < len(idx):
             time.sleep(1.5)  # jaga rate-limit free-tier antar panggilan
     return done, len(idx) - done
+
+def rescore_keywords(video_path, scene_requests):
+    """Panggil /rescore_keywords di .50 (endpoint commit a23d520 tool-analisa-video)
+    lewat SSH ControlPath yg SUDAH dibuka orchestrator.py (TAK bikin sesi baru) --
+    1 request HTTP bawa SEMUA scene sekaligus, BUKAN 1 panggilan SSH per scene
+    (biaya nyata: re-grab-frame+encode CLIP per scene, video panjang bisa
+    puluhan scene). Best-effort PENUH spt rewrite_segments_gemini(): gagal/
+    timeout/.50 tak terjangkau -> None, caller WAJIB jaga highlighted_word lama
+    analyzer (dari transkrip asli) + label 'thd transkrip asli', TAK PERNAH
+    gagalkan seluruh job gara-gara ini."""
+    if not scene_requests:
+        return None
+    payload = json.dumps({"video_path": video_path, "scenes": scene_requests})
+    cmd = (f"curl -s --max-time {RESCORE_TIMEOUT} -X POST {ANALYZER}/rescore_keywords "
+           f"-H 'Content-Type: application/json' -d {shlex.quote(payload)}")
+    try:
+        r = subprocess.run(["ssh", "-o", f"ControlPath={C50_SOCK}", "-p", "22", C50, cmd],
+                           capture_output=True, text=True, timeout=RESCORE_TIMEOUT + 30)
+        if r.returncode != 0:
+            print(f"[rescore] ssh/.50 gagal (rc={r.returncode}) -- pakai highlighted_word analyzer asli.",
+                  file=sys.stderr)
+            return None
+        data = json.loads(r.stdout)
+        results = data.get("results")
+        if not isinstance(results, list):
+            raise ValueError(f"respons tanpa 'results' list: {r.stdout[:200]}")
+        return results
+    except Exception as e:
+        print(f"[rescore] gagal ({e!r}) -- pakai highlighted_word analyzer asli.", file=sys.stderr)
+        return None
 
 def fmt_ts(t):  # detik -> SRT "HH:MM:SS,mmm"
     if t < 0: t = 0
@@ -220,20 +263,45 @@ def _shot_direction(is_hook, is_penutup, p, scenes_in_phase, bl):
         parts.append("syuting di tempat terang/siang hari")
     return "; ".join(parts) + "."
 
-def _highlighted_in_phase(scenes_in_phase):
-    """Kata visual menonjol (CLIP, analyzer semantic.best_matching_word) per scene
-    di fase ini -- SARAN, bukan keputusan pasti (confidence TAK bisa pisahkan
-    bersih kata abstrak yg kebetulan menang dari kata yg benar relevan, lihat
-    GOTCHA terukur di memory project_viral_analyzer). Ditampilkan TERPISAH dari
-    _subs_in_range()/narasi Gemini-rewrite (BUKAN inline-bold di dalamnya) krn
-    kata aslinya (dihitung analyzer thd transkrip whisper SEBELUM rewrite) sering
-    TAK lagi muncul verbatim di teks hasil tulis-ulang Gemini -- bold-inline akan
-    diam2 gagal cocok di banyak kasus."""
-    hits = [(s.get("start", 0) or 0, s.get("end", 0) or 0, s["highlighted_word"], s.get("highlighted_word_conf") or 0)
-            for s in scenes_in_phase if s.get("highlighted_word")]
-    if not hits:
-        return None
-    return ", ".join(f'"{w}" ({st:.1f}-{en:.1f}s, conf {c:.2f})' for st, en, w, c in hits)
+def _bold_word(text, word):
+    """Bold markdown **word** di text (whole-word, case-insensitive). Balikkan
+    (text_baru, ketemu:bool) -- 'ketemu' dipakai caller utk tahu apa bold-nya
+    BENAR kena, bukan diam2 tak ngefek krn kata tak muncul verbatim."""
+    pat = re.compile(r'\b(' + re.escape(word) + r')\b', re.IGNORECASE)
+    new_text, n = pat.subn(r'**\1**', text)
+    return new_text, n > 0
+
+def _render_subs_and_highlights(scenes_in_phase, segs):
+    """Render teks subtitle fase ini PER SCENE (bukan gabung level-fase spt
+    sebelumnya) supaya highlighted_word tiap scene cuma di-bold di subtitle yg
+    BENAR overlap scene itu -- scene lain dlm fase yg sama bisa punya kata
+    highlight BEDA, bold level-fase akan salah tempat.
+
+    Kata di highlighted_word BISA berasal dari teks SUDAH-di-rescore thd hasil
+    tulis-ulang Gemini (lihat main(), --rescore-video-path) -- kalau rescore itu
+    jalan, kata dijamin ketemu verbatim di teks final, bold inline AMAN. Kalau
+    TIDAK (rescore dilewati/gagal), kata itu dari transkrip ASLI (pra-rewrite)
+    dan mungkin TAK muncul lagi di teks final -- _bold_word() balikkan
+    ketemu=False utk kasus itu, scene itu MASUK daftar fallback (ditampilkan
+    terpisah dgn label 'thd transkrip asli', bukan diam2 tanpa tanda apapun)."""
+    seen, parts, fallback = set(), [], []
+    for s in scenes_in_phase:
+        texts = _subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0)
+        hw = s.get("highlighted_word")
+        bolded_here = False
+        for t in texts:
+            if t in seen:
+                continue
+            seen.add(t)
+            if hw:
+                nt, found = _bold_word(t, hw)
+                bolded_here = bolded_here or found
+                parts.append(nt)
+            else:
+                parts.append(t)
+        if hw and not bolded_here:
+            fallback.append((s.get("start", 0) or 0, s.get("end", 0) or 0, hw, s.get("highlighted_word_conf") or 0))
+    return parts, fallback
 
 def _core_message(bp, ph, segs):
     all_text = " ".join(s.get("text", "") for s in segs if s.get("text", "").strip())
@@ -267,6 +335,8 @@ def build_story_script(scenes, segs, ph, bp, base):
     r.append(f"> Dibaca oleh **kreator/model AI kreatif** untuk membayangkan visual & menulis naskah rekam "
              f"ulang. Durasi total {bp['format']['duration_mmss']} ({bp['format']['duration_sec']}s), "
              f"rasio {bp['source']['aspect_ratio']}.\n")
+    r.append("> Kata yang **di-bold** di 'Teks/dialog' = saran AI (CLIP) ttg kata yang paling cocok "
+             "visualnya dengan footage di detik itu — bukan keputusan pasti, cuma penanda.\n")
     opening_sem = bp["hook"]["opening_semantic"] or "tidak diketahui"
     on_beat_txt = (f"selaras irama musik ({int(bp['beat']['on_beat_ratio']*100)}% on-beat)"
                    if bp["beat"]["on_beat_ratio"] else "tanpa data selaras-beat")
@@ -294,8 +364,8 @@ def build_story_script(scenes, segs, ph, bp, base):
         bl = next(iter(top((l.get("brightness_label") for l in lg), 1)), None)
         cl = next(iter(top((l.get("contrast_label") for l in lg), 1)), None)
         tl = next(iter(top((l.get("temperature_label") for l in lg), 1)), None)
-        subs = _subs_in_range(segs, p["start"], p["end"])
-        sub_txt = " / ".join(f'"{t}"' for t in subs) if subs else \
+        sub_parts, hl_fallback = _render_subs_and_highlights(scenes_in_phase, segs)
+        sub_txt = " / ".join(f'"{t}"' for t in sub_parts) if sub_parts else \
             "_(tidak ada narasi suara terdeteksi di sini — kemungkinan pesan lewat teks-di-layar)_"
 
         r.append(f"### Babak {i+1} — {label}\n")
@@ -305,9 +375,9 @@ def build_story_script(scenes, segs, ph, bp, base):
         r.append(f"**Kondisi cahaya:** {_lighting_desc(bl, cl, tl)}.\n")
         r.append(f"**Framing:** {_framing_desc(scenes_in_phase)}.\n")
         r.append(f"**Teks/dialog di segmen ini:** {sub_txt}\n")
-        hl = _highlighted_in_phase(scenes_in_phase)
-        if hl:
-            r.append(f"**Kata visual menonjol (saran CLIP thd transkrip asli, bukan keputusan pasti):** {hl}\n")
+        if hl_fallback:
+            hl_txt = ", ".join(f'"{w}" ({st:.1f}-{en:.1f}s, conf {c:.2f})' for st, en, w, c in hl_fallback)
+            r.append(f"**Kata visual menonjol lainnya (saran CLIP thd transkrip asli, bukan keputusan pasti):** {hl_txt}\n")
         if strong_here:
             r.append(f"**⚡ Titik hook kuat** di detik {strong_here} — momen yang PALING menahan perhatian, "
                      f"jangan lewatkan saat rekam ulang (ekspresi/aksi harus tegas di sini).\n")
@@ -329,17 +399,54 @@ def main():
     ap.add_argument("ir"); ap.add_argument("--out"); ap.add_argument("--min-phase-sec", type=float, default=6.0)
     ap.add_argument("--no-gemini-rewrite", action="store_true",
                      help="lewati rewrite Gemini, pakai teks whisper asli (debug/uji cepat)")
+    ap.add_argument("--rescore-video-path", default=None,
+                     help="path video DI .50 (/data/input/job-N.ext) -- kalau diisi, scene yg subtitle "
+                          "overlap-nya BERUBAH stlh rewrite Gemini di-rescore ulang CLIP thd teks BARU "
+                          "(panggil /rescore_keywords, video WAJIB msh ada di .50 -- lihat rescore_keywords())")
     a = ap.parse_args()
     d = json.load(open(a.ir))
     base = a.out or os.path.splitext(a.ir)[0]
 
     scenes = d.get("scene_analysis") or []
     segs   = d.get("subtitle_segments") or []
+    # overlap-text ASLI per scene (SEBELUM rewrite memutasi segs in-place) --
+    # dipakai nanti utk tahu scene MANA yg subtitle-nya BENAR berubah stlh
+    # rewrite, supaya rescore_keywords() cuma dipanggil utk scene yg perlu
+    # (CLIP re-grab-frame+encode bukan gratis).
+    orig_overlap = {i: " ".join(_subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0))
+                    for i, s in enumerate(scenes)} if a.rescore_video_path else {}
     if segs and not a.no_gemini_rewrite:
         n_ok, n_asli = rewrite_segments_gemini(segs)
         if n_ok or n_asli:
             print(f"gemini rewrite: {n_ok} segmen ditulis ulang, {n_asli} tetap teks asli "
                   f"(cek stderr kalau ada kelompok gagal)")
+
+        # rescore CLIP thd subtitle SUDAH-ditulis-ulang -- highlighted_word
+        # analyzer dihitung thd transkrip whisper SEBELUM rewrite ini, jadi
+        # bisa tak lagi cocok dgn naskah final. Cuma scene yg overlap-text-nya
+        # BENAR berubah yg di-rescore (hemat panggilan CLIP); scene gagal-
+        # rewrite (fallback teks asli, lihat rewrite_segments_gemini) otomatis
+        # terlewati krn teksnya memang sama persis spt sebelum rewrite.
+        if a.rescore_video_path:
+            req_scenes, req_idx = [], []
+            for i, s in enumerate(scenes):
+                new_txt = " ".join(_subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0))
+                if new_txt and new_txt != orig_overlap.get(i, ""):
+                    req_scenes.append({"start": s.get("start", 0) or 0, "end": s.get("end", 0) or 0, "text": new_txt})
+                    req_idx.append(i)
+            if req_scenes:
+                results = rescore_keywords(a.rescore_video_path, req_scenes)
+                if results and len(results) == len(req_idx):
+                    n_hit = sum(1 for res in results if res.get("highlighted_word"))
+                    for idx, res in zip(req_idx, results):
+                        scenes[idx]["highlighted_word"] = res.get("highlighted_word")
+                        scenes[idx]["highlighted_word_conf"] = res.get("highlighted_word_conf")
+                    print(f"rescore keyword: {len(req_idx)} scene subtitle-nya berubah stlh rewrite, "
+                          f"{n_hit} dapat kata visual dari teks BARU.")
+                elif results is not None:
+                    print(f"[rescore] jumlah hasil ({len(results)}) tak cocok jumlah scene diminta "
+                          f"({len(req_idx)}) -- dilewati, pakai highlighted_word analyzer asli.", file=sys.stderr)
+
         # bug nyata ditemukan 6/12: rewrite cuma hidup di 'd' in-memory proses INI --
         # ir_to_remotion.py dipanggil orchestrator sbg subprocess TERPISAH, baca ulang
         # a.ir dari disk, jadi selalu dapat teks asli walau rewrite di atas sukses.

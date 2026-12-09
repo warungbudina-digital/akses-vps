@@ -287,14 +287,20 @@ def write_result(job, data):
         return f"tulis hasil gagal: {r.stderr.strip()[:300]}"
     return None
 
-def build_reproduction(job, analysis):
+def build_reproduction(job, analysis, cpath=None):
     """Panggil ir_to_vn.py LOKAL (akses-vps) supaya tiap job SEKALIAN
     hasilkan cetak-biru reproduksi VN (.srt/.vn-blueprint.json/.cutlist.txt/
     .vn-recipe.md/.segments.json/.story-script.md) -- bukan cuma tersimpan
     di DB. Best-effort: job SUDAH 'analyzed' di DB sebelum fungsi ini
     dipanggil (lihat main()) -- kalau ir_to_vn.py gagal (mis. IR versi lama
     kurang field), itu TAK BOLEH menggagalkan job yg sudah sukses, cuma
-    log peringatan & job kehilangan bonus reproduksi kali ini saja."""
+    log peringatan & job kehilangan bonus reproduksi kali ini saja.
+
+    cpath (path video DI .50, lihat stream_to_c50()) diteruskan sbg
+    --rescore-video-path SUPAYA ir_to_vn.py bisa rescore highlighted_word thd
+    subtitle hasil rewrite Gemini SELAMA video masih ada -- cleanup() (hapus
+    video dari .50) baru dipanggil main() SETELAH fungsi ini, jadi video
+    dijamin masih ada saat ir_to_vn.py jalan."""
     jid = job["id"]
     outdir = os.path.join(REPRO_DIR, f"job-{jid}")
     base = os.path.join(outdir, f"job-{jid}")
@@ -313,8 +319,13 @@ def build_reproduction(job, analysis):
     # DIBUNUH TOTAL -> seluruh reproduksi (bukan cuma rewrite) ikut hilang,
     # bukan cuma fallback per-batch yg dimaksud desainnya -- jauh lebih mahal
     # drpd telat 1-2 menit. Naik ke 600dtk spt preseden operasi berat lain
-    # di file ini (restore DB-VPS, pull_from_dbvps).
-    r = sh_safe(["python3", IR_TO_VN, base + ".ir.json", "--out", base], timeout=600)
+    # di file ini (restore DB-VPS, pull_from_dbvps). rescore_keywords() (2026-
+    # 12-09) sendiri dibatasi RESCORE_TIMEOUT=300dtk di ir_to_vn.py, < separuh
+    # anggaran ini -- Gemini+tulis-file msh kebagian waktu kalau .50 lambat.
+    cmd = ["python3", IR_TO_VN, base + ".ir.json", "--out", base]
+    if cpath:
+        cmd += ["--rescore-video-path", cpath]
+    r = sh_safe(cmd, timeout=600)
     if r.returncode != 0:
         log(f"  (ir_to_vn.py gagal utk job {jid}, analisa TETAP tersimpan di DB, cuma bonus reproduksi dilewati):",
             (r.stderr or r.stdout or "").strip()[:250])
@@ -620,7 +631,7 @@ def main():
             werr = write_result(job, data)
             if werr:
                 log("  x write:", werr); fail_job(job, werr); cleanup(job["id"]); fail += 1; continue
-            outdir = build_reproduction(job, data["analysis"])   # best-effort, tak pernah gagalkan job
+            outdir = build_reproduction(job, data["analysis"], cpath)   # best-effort, tak pernah gagalkan job
             if outdir:
                 write_title_md(job, outdir)                      # best-effort, tak pernah gagalkan job
                 fetch_and_push_footage(job, outdir)              # best-effort, tak pernah gagalkan job
