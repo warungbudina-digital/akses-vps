@@ -74,6 +74,9 @@ def rewrite_segments_gemini(segs):
             "memuat klaim orang-pertama milik pembuat video ASLI (mis. 'aku', "
             "'channel-ku', 'subscribe channel-ku'), ubah jadi sudut pandang "
             "pihak ketiga (mis. 'menurut video ini...', 'sumber ini menyebut...'). "
+            "PERTAHANKAN BAHASA ASLI tiap baris APA ADANYA (baris Inggris -> tulis "
+            "ulang TETAP dalam Inggris; baris Indonesia -> tetap Indonesia; dst) -- "
+            "JANGAN PERNAH menerjemahkan ke bahasa lain, walau kamu bisa. "
             f"JAGA jumlah baris PERSIS {len(texts)} (satu rewrite per baris input, "
             "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
             + json.dumps(texts, ensure_ascii=False)
