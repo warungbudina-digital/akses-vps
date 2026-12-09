@@ -55,7 +55,16 @@ if docker image inspect "$IMAGE" >/dev/null 2>&1; then
   log "image sudah ada -> skip build"
 else
   log "image absen -> build $VARIANT (WITH_ML=$WITH_ML), bisa lama..."
-  DOCKER_BUILDKIT=0 docker build --build-arg WITH_ML="$WITH_ML" -t "$IMAGE" .
+  # ASR_MODEL/CLIP_MODEL di .env HANYA kepakai compose (runtime), raw `docker
+  # build` ini TAK otomatis baca .env -- tanpa baris ini, override di .env
+  # diam-diam nol efek (model yg di-bake ke image tetap default Dockerfile),
+  # baru ketahuan container gagal start model krn HF_HUB_OFFLINE=1 (lihat
+  # komentar ARG CLIP_MODEL di Dockerfile).
+  set -a; [ -f .env ] && source .env; set +a
+  DOCKER_BUILDKIT=0 docker build --build-arg WITH_ML="$WITH_ML" \
+    --build-arg ASR_MODEL="${ASR_MODEL:-small}" \
+    --build-arg CLIP_MODEL="${CLIP_MODEL:-openai/clip-vit-base-patch32}" \
+    -t "$IMAGE" .
 fi
 
 # 4. up (pakai image yg sudah ada, jangan rebuild via compose/buildkit)

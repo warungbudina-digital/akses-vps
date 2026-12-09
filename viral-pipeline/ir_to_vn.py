@@ -114,6 +114,18 @@ def build_srt(segs):
         out.append(f"{i}\n{fmt_ts(s.get('start',0))} --> {fmt_ts(s.get('end',0))}\n{txt}\n")
     return "\n".join(out)
 
+def _vote_excl_unknown(values):
+    """Modus suatu field CLIP (semantic/emotion) dlm 1 fase, ABAIKAN 'unknown'
+    kecuali SEMUA scene di fase itu 'unknown' -- sejak semantic.py analyzer
+    kasih 'unknown' per-scene saat confidence rendah/wajah absen (bukan cuma
+    saat model absen spt sebelumnya), 'unknown' jadi jauh lebih sering muncul
+    campur dgn label asli dlm 1 fase gabungan; tanpa ini modus bisa salah
+    pilih 'unknown' walau mayoritas scene PUNYA label asli yg lebih informatif."""
+    known = [v for v in values if v and v != "unknown"]
+    pool = known if known else list(values)
+    return Counter(pool).most_common(1)[0][0] if pool else "unknown"
+
+
 def phases(scenes, min_phase_sec):
     """Kelompokkan scene beruntun ber-semantic sama jadi FASE (storyboard).
     Fase pendek digabung ke tetangga supaya jumlahnya manusiawi."""
@@ -142,8 +154,8 @@ def phases(scenes, min_phase_sec):
             "dur_sec": round(d, 2),
             "n_cuts": len(sc),
             "avg_cut_sec": round(d / len(sc), 2),
-            "semantic": Counter(s.get("semantic") for s in sc).most_common(1)[0][0],
-            "emotion":  Counter(s.get("emotion")  for s in sc).most_common(1)[0][0],
+            "semantic": _vote_excl_unknown([s.get("semantic") for s in sc]),
+            "emotion":  _vote_excl_unknown([s.get("emotion")  for s in sc]),
             "camera":   top((s.get("camera_movement") for s in sc), 3),
             "beat_sync_ratio": round(sum(1 for s in sc if s.get("beat_sync")) / len(sc), 2),
         })
