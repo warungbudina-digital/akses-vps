@@ -359,7 +359,11 @@ def _tts_call(text, model_id, access_token):
         except urllib.error.HTTPError as e:
             err_body = e.read().decode(errors="replace")[:500]
             last_err = f"HTTP {e.code}: {err_body}"
-            if e.code == 429 and attempt < 2:
+            # 429 = rate limit, retry biasa. 400 "usage guidelines" TERBUKTI 10/12 bisa
+            # false-positive SESAAT (job-10 chunk 17: gagal sekali, retry manual 3x langsung
+            # sukses semua, teks sama persis, nol diedit) -- retry sebelum nyerah, tapi kalau
+            # tetap gagal 3x beruntun anggap genuinely diblokir (jangan retry selamanya).
+            if (e.code == 429 or (e.code == 400 and "usage guidelines" in err_body.lower())) and attempt < 2:
                 time.sleep(5)
                 continue
             break
