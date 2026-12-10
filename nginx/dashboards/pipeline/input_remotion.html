@@ -53,7 +53,7 @@
   </form>
   <div id="msg"></div>
   <button type="button" id="retryBtn" class="secondary" style="display:none;">Retry</button>
-  <button type="button" id="narrationBtn" class="secondary" style="display:none;">Mux Narasi (file narasi ElevenLabs)</button>
+  <button type="button" id="narrationBtn" class="secondary" style="display:none;">Mux Narasi (file narasi dari tts_api.py)</button>
 
   <details>
     <summary>Token akses</summary>
@@ -83,6 +83,37 @@
     var lastJob = localStorage.getItem(LAST_JOB_KEY);
     if (lastJob) jobIdEl.value = lastJob;
   } catch (e) {}
+
+  // (2026-12-10) Tanpa ini, user yg buka halaman lagi SETELAH render lama
+  // selesai (mis. mau klik "Mux Narasi" stlh narasi final siap, bisa
+  // berjam-jam/besoknya) tak pernah lihat status job sampai mereka sendiri
+  // ngirim form render baru -- poll() dulu cuma dipicu dari submit/retry/
+  // narrationBtn, nol trigger di page-load. jobId `change` jg dipicu biar
+  // ganti job ID manual langsung nunjuk status job itu.
+  function pollIfReady() {
+    var jobId = jobIdEl.value.trim();
+    var token = tokenEl.value.trim();
+    if (jobId && token) startPoll(jobId, token);
+  }
+  pollIfReady();
+  jobIdEl.addEventListener("change", pollIfReady);
+  // `change` baru pecah saat blur -- isi terprogram (mis. automation `fill()`,
+  // atau autofill browser) cuma lepas event `input`, nol `change` kalau nol
+  // blur beneran terjadi. Debounce 500ms (bukan langsung) biar user ngetik
+  // manual digit-per-digit tak nge-poll tiap keystroke.
+  var jobIdDebounce = null;
+  jobIdEl.addEventListener("input", function () {
+    if (jobIdDebounce) clearTimeout(jobIdDebounce);
+    jobIdDebounce = setTimeout(pollIfReady, 500);
+  });
+  // Sebelumnya token CUMA tersimpan ke localStorage di dalam handler submit
+  // render -- kalau user cuma mau klik Retry/Mux Narasi (nol render baru),
+  // token kepakai utk sesi ini tapi HILANG lagi stlh reload. Sibling
+  // dashboard (manual-fetch.html/inputsrt.html) sudah simpan on-blur -- pola
+  // disamakan di sini.
+  tokenEl.addEventListener("change", function () {
+    try { localStorage.setItem(TOKEN_KEY, tokenEl.value.trim()); } catch (e) {}
+  });
 
   function showMsg(text, cls) {
     msg.textContent = text;
@@ -121,7 +152,7 @@
       (st.state === "error" && st.error_stage === "muxing_narration");
     narrationBtn.style.display = showNarration ? "block" : "none";
     narrationBtn.textContent = (st.state === "error" && st.error_stage === "muxing_narration")
-      ? "Coba lagi Mux Narasi" : "Mux Narasi (" + (st.job_id || "job") + "-narration-elevenlabs.mp3)";
+      ? "Coba lagi Mux Narasi" : "Mux Narasi (" + (st.job_id || "job") + "-narration-gemini.mp3)";
 
     var stillRunning = (st.state === "dispatching" || st.state === "rendering" ||
       st.state === "downloading_artifact" || st.state === "muxing_audio" ||

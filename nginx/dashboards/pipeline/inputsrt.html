@@ -43,8 +43,8 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Generate Narasi TTS (ElevenLabs)</h1>
-  <p class="sub">Tempel isi <code>.srt</code> (atau narasi polos) -- dibersihkan dulu di server (nol credit), lalu REVISI bebas di kotak kedua sebelum generate. Output otomatis terkirim ke RN7 <code>/sdcard/Movies/voice-audio-recorder/job-&lt;id&gt;/</code> (folder suara yang sudah ada), salinan juga tersimpan di hub.</p>
+  <h1>Generate Narasi TTS (Gemini)</h1>
+  <p class="sub">Tempel isi <code>.srt</code> (atau narasi polos) -- dibersihkan dulu di server (nol biaya), lalu REVISI bebas di kotak kedua sebelum generate. Output otomatis terkirim ke RN7 <code>/sdcard/Movies/voice-audio-recorder/job-&lt;id&gt;/</code> (folder suara yang sudah ada), salinan juga tersimpan di hub.</p>
 
   <label for="jobId">Job ID</label>
   <input type="text" id="jobId" placeholder="3 (atau job-3)" autocomplete="off">
@@ -53,7 +53,7 @@
   <textarea id="rawSrt" placeholder="1
 00:00:00,000 --> 00:00:02,000
 Teks subtitle di sini..."></textarea>
-  <button type="button" id="cleanBtn" class="secondary">Bersihkan jadi narasi (nol credit)</button>
+  <button type="button" id="cleanBtn" class="secondary">Bersihkan jadi narasi (nol biaya)</button>
   <div id="warnBox"></div>
 
   <div class="section">
@@ -63,9 +63,7 @@ Teks subtitle di sini..."></textarea>
 
     <label for="modelSel">Model suara</label>
     <select id="modelSel">
-      <option value="eleven_turbo_v2_5" selected>Turbo v2.5 (hemat, 0.5x credit/karakter -- default)</option>
-      <option value="eleven_flash_v2_5">Flash v2.5 (hemat, 0.5x credit/karakter)</option>
-      <option value="eleven_multilingual_v2">Multilingual v2 (kualitas maksimal, 1x credit/karakter)</option>
+      <option value="gemini-2.5-flash-tts" selected>Gemini 2.5 Flash TTS -- suara Enceladus (id-ID)</option>
     </select>
 
     <button type="button" id="genBtn">Generate &amp; kirim ke RN7</button>
@@ -118,14 +116,12 @@ Teks subtitle di sini..."></textarea>
     return h;
   }
 
-  function renderStats(charCount, chunkCount, estTurbo, estML, model) {
-    var est = (model === "eleven_multilingual_v2") ? estML : estTurbo;
+  function renderStats(charCount, chunkCount, estCostUsd) {
     stats.innerHTML = "";
     stats.style.display = "block";
     var parts = [
       charCount + " karakter", chunkCount + " chunk",
-      "~" + est + " credit (model terpilih)",
-      "(Turbo ~" + estTurbo + " / Multilingual v2 ~" + estML + ")"
+      "~$" + estCostUsd + " (estimasi kasar, Gemini 2.5 Flash TTS)"
     ];
     stats.textContent = parts.join(" · ");
   }
@@ -142,11 +138,10 @@ Teks subtitle di sini..."></textarea>
       body: JSON.stringify({ raw_text: raw })
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
-        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol credit)";
+        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol biaya)";
         if (res.status === 200 && res.body.ok) {
           cleanedEl.value = res.body.cleaned_text;
-          renderStats(res.body.char_count, res.body.chunk_count, res.body.est_credits_turbo,
-                      res.body.est_credits_multilingual_v2, modelEl.value);
+          renderStats(res.body.char_count, res.body.chunk_count, res.body.est_cost_usd);
           if (res.body.warnings && res.body.warnings.length) {
             warnBox.textContent = "⚠ " + res.body.warnings.join("\n⚠ ");
             warnBox.style.display = "block";
@@ -161,22 +156,20 @@ Teks subtitle di sini..."></textarea>
         }
       })
       .catch(function (e) {
-        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol credit)";
+        cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol biaya)";
         showMsg("Gagal kontak server: " + e, "err");
       });
   });
 
   cleanedEl.addEventListener("input", function () {
-    // Estimasi credit ringan di klien (karakter saja) tiap kali user revisi --
+    // Estimasi biaya ringan di klien (karakter saja) tiap kali user revisi --
     // angka pasti (jumlah chunk) baru dari server saat klik "Bersihkan" lagi.
+    // Rumus sama dgn est_cost_usd() server: token teks char/4 * $0.50/1M +
+    // token audio (char/8dtk * 25tok/dtk) * $10/1M.
     if (stats.style.display !== "block") return;
     var n = cleanedEl.value.length;
-    var turbo = Math.round(n * 0.5), ml = n;
-    var est = (modelEl.value === "eleven_multilingual_v2") ? ml : turbo;
-    stats.textContent = n + " karakter (setelah revisi) · ~" + est + " credit (model terpilih) · (Turbo ~" + turbo + " / Multilingual v2 ~" + ml + ")";
-  });
-  modelEl.addEventListener("change", function () {
-    cleanedEl.dispatchEvent(new Event("input"));
+    var cost = ((n / 4 / 1e6) * 0.50) + (((n / 8 * 25) / 1e6) * 10.0);
+    stats.textContent = n + " karakter (setelah revisi) · ~$" + cost.toFixed(4) + " (estimasi kasar, Gemini 2.5 Flash TTS)";
   });
 
   var STAGE_LABEL = {

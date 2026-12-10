@@ -2,15 +2,15 @@
 """tts_api.py — backend inputsrt.html (pipeline.obc-crypto.com).
 
 User tempel isi .srt (atau narasi teks biasa) -> POST /api/tts/preview
-MEMBERSIHKAN teks SAJA (nol panggilan ElevenLabs, nol credit) -> user
+MEMBERSIHKAN teks SAJA (nol panggilan Gemini TTS, nol biaya) -> user
 merevisi hasilnya bebas di textarea -> POST /api/tts/jobs/<id>/generate
 mengirim TEKS YANG SUDAH DIREVISI itu -> servis ini: (1) pecah jadi
 chunk per-KELOMPOK KALIMAT TETAP (bukan greedy character-packing --
 lihat group_chunks(), alasan ada di situ), (2) tiap chunk di-cache via
-hash(model+voice+voice_settings+teks) di ~/viral-pipeline/tts-cache/
-PERSISTEN lintas-job (edit kecil di satu kalimat cuma bayar ulang satu
-chunk, bukan seluruh job -- dan kalimat yang PERSIS SAMA lintas job,
-mis. intro/outro berulang, otomatis 0 credit), (3) gabung via ffmpeg
+hash(model+voice+teks) di ~/viral-pipeline/tts-cache/ PERSISTEN
+lintas-job (edit kecil di satu kalimat cuma bayar ulang satu chunk,
+bukan seluruh job -- dan kalimat yang PERSIS SAMA lintas job, mis.
+intro/outro berulang, otomatis 0 biaya), (3) gabung via ffmpeg
 concat, (4) verifikasi durasi via ffprobe (bukan cuma percaya HTTP 200),
 (5) push ke RN7 /sdcard/Movies/voice-audio-recorder/job-<id>/ (folder
 NYATA yang sudah ada, dipakai user simpan rekaman suara sendiri --
@@ -28,12 +28,19 @@ key baru), bind 172.19.0.1:<PORT> (gateway docker), POST trigger
 threading.Thread background + _busy lock (1 job sekaligus), status
 ditulis file JSON di-poll via GET, _recover_interrupted() saat startup.
 
-Kunci ElevenLabs: ~/.config/elevenlabs/credentials.env
-(ELEVENLABS_API_KEY=...) -- dibaca per-panggilan, di-set None lagi
-sesudahnya, TAK PERNAH dikirim ke frontend.
+Backend suara: Google Cloud Text-to-Speech + suara Gemini (BUKAN
+ElevenLabs lagi, diganti 2026-12-10 -- lihat memory
+project_pipeline_tts_api.md & project_gemini_tts_migration.md). Auth
+via service-account JSON (~/.config/gcp-tts/service-account.json,
+project GCP `gemini-tts-wbd1`) -- ditukar jadi access-token OAuth2
+(JWT RS256 ditandatangani via `openssl` CLI, bukan lib pip, konsisten
+dgn gaya stdlib-only modul ini) per job run, TAK PERNAH dikirim ke
+frontend. ElevenLabs API key LAMA (~/.config/elevenlabs/) tak lagi
+dipakai modul ini (biarkan di disk, tak dihapus -- riwayat job lama).
 
 Env: TTS_API_PORT (default 8101), TTS_API_BIND (default 172.19.0.1).
 """
+import base64
 import glob
 import hashlib
 import json
@@ -41,6 +48,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -57,13 +65,23 @@ RN7_TARGET_BASE = "/sdcard/Movies/voice-audio-recorder"  # folder NYATA yg sudah
 RN7_CONTAINER = "tool-appium-appium-1"
 RN7_IP = "10.66.66.6"
 
-VOICE_ID = "irkXqn9QFrZY8JjJOVDl"  # "warungbudina-voice", klon suara user sendiri
-ELEVENLABS_KEY_FILE = os.path.expanduser("~/.config/elevenlabs/credentials.env")
-VOICE_SETTINGS = {"stability": 0.5, "similarity_boost": 0.8}
-ALLOWED_MODELS = ("eleven_turbo_v2_5", "eleven_flash_v2_5", "eleven_multilingual_v2")
-DEFAULT_MODEL = "eleven_turbo_v2_5"  # keputusan user 2026-12-05 (lihat memory project_elevenlabs_voice_clone_tts.md)
+GCP_SA_FILE = os.path.expanduser("~/.config/gcp-tts/service-account.json")
+GCP_PROJECT = "gemini-tts-wbd1"  # quota project (header x-goog-user-project), BUKAN jangihbot (pilihan eksplisit user)
+GCP_OAUTH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+VOICE_NAME = "Enceladus"  # suara Gemini (keputusan user 10/12, ganti dari Achernar)
+GCP_LANGUAGE_CODE = "id-ID"
+# HANYA model yg SUDAH diverifikasi nyata (panggilan sungguhan + ffprobe) yg dimasukkan di sini --
+# jangan tambah model lain tanpa tes ulang (voice/model Gemini TTS lain BELUM tentu kompatibel
+# lewat endpoint Cloud TTS yg sama, lihat insiden aiplatform.endpoints.predict 10/12).
+ALLOWED_MODELS = ("gemini-2.5-flash-tts",)
+DEFAULT_MODEL = "gemini-2.5-flash-tts"
+# Instruksi gaya bicara (field `prompt` di SynthesisInput, TERPISAH dari `text`) --
+# diuji nyata 10/12: teks IDENTIK durasi 6,43dtk (tanpa) vs 7,56dtk (dengan) -- diterima
+# API & benar2 mengubah delivery, bukan diabaikan diam-diam. Bahasa Inggris utk instruksi
+# gaya + teks Indonesia utk isi TERBUKTI jalan bareng (model paham lintas-bahasa).
+STYLE_PROMPT = "Read aloud in a warm sweet, welcoming tone, professional."
 
-MAX_TEXT_CHARS = 100_000       # sanity cap (bukan limit ElevenLabs -- cegah salah-tempel/abuse)
+MAX_TEXT_CHARS = 100_000       # sanity cap (bukan limit provider -- cegah salah-tempel/abuse)
 GROUP_SIZE = 10                # kalimat/chunk -- lihat group_chunks()
 HARD_CHAR_CAP = 3000           # jaring pengaman per chunk (kalimat ekstra panjang/tanpa titik)
 DISK_FLOOR_MB = 300
@@ -101,16 +119,44 @@ def load_token():
 TOKEN = load_token()
 
 
-def load_elevenlabs_key():
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def load_gcp_access_token():
+    """Tukar service-account JSON -> access token OAuth2 (JWT RS256, ditandatangani
+    via `openssl` CLI -- stdlib-only, konsisten gaya modul ini, nol lib pip tambahan).
+    Dipanggil sekali per job run (token hidup ~1 jam, cukup utk 1 job), TAK PERNAH
+    dikirim ke frontend."""
     try:
-        with open(ELEVENLABS_KEY_FILE) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("ELEVENLABS_API_KEY="):
-                    return line.split("=", 1)[1].strip()
+        with open(GCP_SA_FILE) as f:
+            sa = json.load(f)
     except FileNotFoundError:
-        pass
-    return None
+        return None
+    header = {"alg": "RS256", "typ": "JWT"}
+    now = int(time.time())
+    claims = {
+        "iss": sa["client_email"], "scope": GCP_OAUTH_SCOPE,
+        "aud": sa["token_uri"], "iat": now, "exp": now + 3600,
+    }
+    signing_input = (_b64url(json.dumps(header).encode()) + "." +
+                      _b64url(json.dumps(claims).encode())).encode()
+    fd, keyfile = tempfile.mkstemp(suffix=".pem")
+    try:
+        os.write(fd, sa["private_key"].encode())
+        os.close(fd)
+        os.chmod(keyfile, 0o600)
+        proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", keyfile],
+                               input=signing_input, capture_output=True, check=True)
+    finally:
+        os.unlink(keyfile)
+    jwt = signing_input.decode() + "." + _b64url(proc.stdout)
+    body = ("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" + jwt).encode()
+    req = urllib.request.Request(sa["token_uri"], data=body, method="POST",
+                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        tok = json.loads(resp.read())
+    return tok["access_token"]
 
 
 def _now():
@@ -140,7 +186,7 @@ def _text_path(nid):
 
 
 def _final_path(nid):
-    return os.path.join(_job_dir(nid), f"job-{nid}-narration-elevenlabs.mp3")
+    return os.path.join(_job_dir(nid), f"job-{nid}-narration-gemini.mp3")
 
 
 def _read_json(path, default=None):
@@ -266,37 +312,49 @@ def group_chunks(sentences, group_size=GROUP_SIZE, hard_cap=HARD_CHAR_CAP):
     return chunks
 
 
-def est_credits(char_count, model_id):
-    rate = 0.5 if model_id in ("eleven_turbo_v2_5", "eleven_flash_v2_5") else 1.0
-    return round(char_count * rate)
+def est_cost_usd(char_count, model_id):
+    """Estimasi KASAR biaya USD Gemini TTS (token teks $0.50/1M + token audio
+    $10/1M, tier gemini-2.5-flash -- lihat memory project_gemini_tts_migration.md).
+    token teks ~= char/4 (rasio umum teks campuran); durasi audio ~= char/8dtk
+    (observasi nyata 10/12: ~8 char/dtk suara Achernar id-ID); token audio =
+    durasi*25 (dokumentasi resmi Google: 25 token/dtk audio). Dibulatkan,
+    BUKAN tagihan pasti -- hanya estimasi tampilan utk user."""
+    text_tokens = char_count / 4
+    audio_sec = char_count / 8
+    audio_tokens = audio_sec * 25
+    return round(text_tokens / 1_000_000 * 0.50 + audio_tokens / 1_000_000 * 10.0, 4)
 
 
-def _chunk_hash(model_id, voice_id, voice_settings, text):
+def _chunk_hash(model_id, voice_name, style_prompt, text):
     h = hashlib.sha256()
     h.update(model_id.encode())
     h.update(b"|")
-    h.update(voice_id.encode())
+    h.update(voice_name.encode())
     h.update(b"|")
-    h.update(json.dumps(voice_settings, sort_keys=True).encode())
+    h.update(style_prompt.encode())
     h.update(b"|")
     h.update(text.encode("utf-8"))
     return h.hexdigest()
 
 
-def _tts_call(text, model_id, api_key):
-    body = {"text": text, "model_id": model_id, "voice_settings": VOICE_SETTINGS}
-    if model_id in ("eleven_turbo_v2_5", "eleven_flash_v2_5"):
-        body["language_code"] = "id"
+def _tts_call(text, model_id, access_token):
+    body = {
+        "input": {"text": text, "prompt": STYLE_PROMPT},
+        "voice": {"languageCode": GCP_LANGUAGE_CODE, "name": VOICE_NAME, "modelName": model_id},
+        "audioConfig": {"audioEncoding": "MP3"},
+    }
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
-        f"https://api.elevenlabs.io/v1/text-to-speech/{VOICE_ID}",
+        "https://texttospeech.googleapis.com/v1/text:synthesize",
         data=data, method="POST",
-        headers={"xi-api-key": api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"})
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json",
+                 "x-goog-user-project": GCP_PROJECT})
     last_err = None
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
-                return resp.read(), None
+                result = json.loads(resp.read())
+            return base64.b64decode(result["audioContent"]), None
         except urllib.error.HTTPError as e:
             err_body = e.read().decode(errors="replace")[:500]
             last_err = f"HTTP {e.code}: {err_body}"
@@ -320,15 +378,15 @@ def _run_generate(nid, text, model_id):
         log(f"[{jid}] ERROR @ {stage}: {message}")
 
     try:
-        api_key = load_elevenlabs_key()
-        if not api_key:
-            fail("validating", f"ELEVENLABS_API_KEY tak ketemu di {ELEVENLABS_KEY_FILE}.")
+        access_token = load_gcp_access_token()
+        if not access_token:
+            fail("validating", f"Service-account GCP tak ketemu/gagal ditukar token di {GCP_SA_FILE}.")
             return
 
         sentences = split_sentences(text)
         chunks = group_chunks(sentences)
         if not chunks:
-            api_key = None
+            access_token = None
             fail("validating", "Teks kosong setelah dipecah kalimat -- tak ada yg bisa digenerate.")
             return
 
@@ -344,14 +402,14 @@ def _run_generate(nid, text, model_id):
         chunk_paths = []
         from_cache = 0
         for i, chunk_text in enumerate(chunks):
-            h = _chunk_hash(model_id, VOICE_ID, VOICE_SETTINGS, chunk_text)
+            h = _chunk_hash(model_id, VOICE_NAME, STYLE_PROMPT, chunk_text)
             cache_path = os.path.join(CACHE_DIR, h + ".mp3")
             if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
                 from_cache += 1
             else:
-                audio, err = _tts_call(chunk_text, model_id, api_key)
+                audio, err = _tts_call(chunk_text, model_id, access_token)
                 if audio is None:
-                    api_key = None
+                    access_token = None
                     fail("generating_chunks", f"chunk {i + 1}/{len(chunks)} gagal: {err}")
                     return
                 with open(cache_path, "wb") as f:
@@ -362,7 +420,7 @@ def _run_generate(nid, text, model_id):
             status["chunks_from_cache"] = from_cache
             status["message"] = f"Menghasilkan suara ({i + 1}/{len(chunks)}, {from_cache} dari cache)..."
             _write_status(nid, status)
-        api_key = None
+        access_token = None
 
         status.update(state="concatenating", message="Menggabungkan audio...")
         _write_status(nid, status)
@@ -392,7 +450,7 @@ def _run_generate(nid, text, model_id):
 
         local_size = os.path.getsize(final_path)
         status.update(local_mp3_path=final_path, local_size_bytes=local_size, duration_sec=round(duration, 1))
-        status["est_credits"] = est_credits(len(text), model_id)
+        status["est_cost_usd"] = est_cost_usd(len(text), model_id)
         _write_status(nid, status)
         log(f"[{jid}] audio final: {local_size} bytes, {duration:.1f}dtk, cache {from_cache}/{len(chunks)} chunk")
 
@@ -560,8 +618,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {
                 "ok": True, "cleaned_text": cleaned, "warnings": warnings,
                 "char_count": char_count, "chunk_count": chunk_count,
-                "est_credits_turbo": est_credits(char_count, "eleven_turbo_v2_5"),
-                "est_credits_multilingual_v2": est_credits(char_count, "eleven_multilingual_v2"),
+                "est_cost_usd": est_cost_usd(char_count, DEFAULT_MODEL),
             })
             return
 
@@ -630,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
         text_meta = {"char_count": char_count, "model_id": model_id, "chunk_count": len(chunks)}
         status = {"job_id": f"job-{nid}", "state": "validating", "error_stage": None,
                    "message": "Memulai...", "started_utc": _now(), "text_meta": text_meta,
-                   "est_credits": est_credits(char_count, model_id),
+                   "est_cost_usd": est_cost_usd(char_count, model_id),
                    "chunks_total": len(chunks), "chunks_done": 0, "chunks_from_cache": 0,
                    "local_mp3_path": None, "local_size_bytes": None, "rn7_path": None}
         _write_status(nid, status)

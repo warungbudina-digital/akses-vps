@@ -142,9 +142,15 @@ def _mp4_path(nid):
 
 
 def _narration_path(nid):
-    """Konvensi nama tetap dari tts_api.py/ElevenLabs -- JANGAN cocok file
-    `.OLD-*` (versi lama yg sengaja disisihkan, lihat reproductions/job-10/tts/)."""
-    return os.path.join(REPRO_DIR, f"job-{nid}", "tts", f"job-{nid}-narration-elevenlabs.mp3")
+    """Konvensi nama tetap dari tts_api.py -- JANGAN cocok file `.OLD-*` (versi lama
+    yg sengaja disisihkan, lihat reproductions/job-10/tts/). Provider ganti ElevenLabs
+    -> Gemini TTS 2026-12-10: cek nama baru dulu, fallback ke nama lama utk job lama
+    yang narasinya sudah digenerate sebelum migrasi (jangan patahkan job-10 dkk)."""
+    tts_dir = os.path.join(REPRO_DIR, f"job-{nid}", "tts")
+    gemini_path = os.path.join(tts_dir, f"job-{nid}-narration-gemini.mp3")
+    if os.path.isfile(gemini_path):
+        return gemini_path
+    return os.path.join(tts_dir, f"job-{nid}-narration-elevenlabs.mp3")
 
 
 def _read_json(path, default=None):
@@ -438,10 +444,10 @@ def _apply_narration(nid, status):
     """Tahap OPSIONAL, dipicu MANUAL dari dashboard (tombol terpisah di
     input_remotion.html, endpoint /apply-narration) -- BUKAN bagian otomatis
     _run_render. Alasan manual (beda dari _apply_sfx yg otomatis): file narasi
-    ElevenLabs disiapkan lewat proses terpisah (tts_api.py/inputsrt.html,
-    kadang direvisi beberapa kali -- lihat *.OLD-*.mp3 di reproductions/job-10/
-    tts/), jarang siap PAS saat render dipicu. User klik sendiri begitu file
-    narasi final ada, sama pola /retry.
+    disiapkan lewat proses terpisah (tts_api.py/inputsrt.html, pakai Gemini TTS
+    sejak 2026-12-10, kadang direvisi beberapa kali -- lihat *.OLD-*.mp3 di
+    reproductions/job-10/tts/), jarang siap PAS saat render dipicu. User klik
+    sendiri begitu file narasi final ada, sama pola /retry.
 
     Beda dari _apply_sfx (fail-open, SFX cuma bonus): narasi BUKAN bonus --
     gagal verifikasi durasi video/audio -> DIBATALKAN, mp4 asli (SFX only)
@@ -494,11 +500,36 @@ def _apply_narration(nid, status):
     status.update(state="muxing_narration", message="Menyisipkan narasi (dipicu manual dari dashboard)...")
     _write_status(nid, status)
 
+    props_meta = status.get("props_meta") or {}
+    total_frames = props_meta.get("total_frames")
+    fps = props_meta.get("fps") or 30
+    total_sec = (total_frames / fps) if total_frames else 2000
+
     AFMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
     muxed_path = video_path + ".narrated.mp4"
-    cmd = ["ffmpeg", "-y", "-i", video_path, "-i", narration_path,
+
+    # _apply_sfx() fail-open bisa lolos hasilkan video TANPA audio track sama
+    # sekali (scenespec kosong/Freesound down/nol cue cocok) -- `[0:a]` di
+    # filter_complex akan bikin ffmpeg gagal keras (bukan fail-open) kalau
+    # dipaksa tanpa cek. Base diam via anullsrc kalau video memang bisu, pola
+    # SAMA PERSIS base `_apply_sfx` sendiri.
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                            "-show_entries", "stream=index", "-of", "csv=p=0", video_path],
+                           capture_output=True, text=True, timeout=30)
+    video_has_audio = bool((probe.stdout or "").strip())
+    if video_has_audio:
+        bg_inputs = ["-i", video_path]
+        bg_filter = f"[0:a]{AFMT},volume=0.7[bg]"
+        fg_idx = 1
+    else:
+        log(f"[{jid}] narasi: video tanpa audio track (SFX fail-open?), base diam anullsrc dipakai")
+        bg_inputs = ["-i", video_path, "-f", "lavfi", "-t", f"{total_sec:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        bg_filter = f"[1:a]{AFMT}[bg]"
+        fg_idx = 2
+
+    cmd = ["ffmpeg", "-y", *bg_inputs, "-i", narration_path,
            "-filter_complex",
-           f"[0:a]{AFMT},volume=0.7[bg];[1:a]{AFMT},volume=1.0[fg];"
+           f"{bg_filter};[{fg_idx}:a]{AFMT},volume=1.0[fg];"
            f"[bg][fg]amix=inputs=2:normalize=0:dropout_transition=0:duration=longest[aout]",
            "-map", "0:v", "-map", "[aout]",
            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
@@ -507,10 +538,6 @@ def _apply_narration(nid, status):
     # lama 300dtk (size-based, 428MB/2MB=214) -- 70% budget terpakai, NYARIS utk
     # video skala ini, bakal GAGAL utk video lbh panjang. Skala dari DURASI
     # (audio re-encode mendominasi, bukan size file) + margin 2x diukur.
-    props_meta = status.get("props_meta") or {}
-    total_frames = props_meta.get("total_frames")
-    fps = props_meta.get("fps") or 30
-    total_sec = (total_frames / fps) if total_frames else 2000
     ffmpeg_timeout = max(600, int(2 * total_sec))
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=ffmpeg_timeout)
@@ -571,6 +598,26 @@ def _apply_narration(nid, status):
     _write_status(nid, status)
     log(f"[{jid}] narasi termux ({status['local_size_bytes']} bytes, durasi v={vdur:.1f}/a={adur:.1f}dtk)")
     return True, "narasi berhasil dimux, mengirim ulang ke RN7..."
+
+
+def _delete_rn7_file(path):
+    """Hapus 1 file RN7 by path -- dipakai `_apply_narration` setelah mux+push
+    sukses, biar versi pra-narasi tak menumpuk di RN7 tiap kali tombol "Mux
+    Narasi" dipakai. Fail-open & TAK PERNAH raise (video baru SUDAH terkirim
+    sukses saat ini dipanggil -- gagal bersih-bersih bukan alasan job jadi
+    error)."""
+    try:
+        udid = prf.resolve_udid(RN7_CONTAINER, RN7_IP)
+        if not udid:
+            log(f"hapus RN7 versi lama dilewati (RN7 tak terjangkau): {path}")
+            return
+        rc, msg = prf.adb(RN7_CONTAINER, ["-s", udid, "shell", "rm", "-f", path], timeout=30)
+        if rc == 0:
+            log(f"RN7 versi lama dihapus: {path}")
+        else:
+            log(f"gagal hapus RN7 versi lama (bukan fatal): {path} ({msg})")
+    except Exception as e:
+        log(f"exception hapus RN7 versi lama (bukan fatal): {e!r}"[:300])
 
 
 def _push_to_rn7(nid, status):
@@ -921,9 +968,13 @@ class Handler(BaseHTTPRequestHandler):
 
             def _run_narration():
                 try:
+                    old_rn7_path = status.get("rn7_path")  # versi pra-narasi, hapus kalau mux+push baru sukses
                     ok, msg = _apply_narration(nid, status)
                     if ok:
                         _push_to_rn7(nid, status)
+                        new_rn7_path = status.get("rn7_path")
+                        if status.get("state") == "done" and old_rn7_path and old_rn7_path != new_rn7_path:
+                            _delete_rn7_file(old_rn7_path)
                     else:
                         status.update(state="error", error_stage="muxing_narration", message=msg)
                         _write_status(nid, status)
