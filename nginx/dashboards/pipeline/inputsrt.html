@@ -63,7 +63,7 @@ Teks subtitle di sini..."></textarea>
 
     <label for="modelSel">Model suara</label>
     <select id="modelSel">
-      <option value="gemini-2.5-flash-tts" selected>Gemini 2.5 Flash TTS -- suara Enceladus (id-ID)</option>
+      <option value="gemini-3.1-flash-tts-preview" selected>Gemini 3.1 Flash TTS -- suara Enceladus (id-ID)</option>
     </select>
 
     <button type="button" id="genBtn">Generate &amp; kirim ke RN7</button>
@@ -121,7 +121,7 @@ Teks subtitle di sini..."></textarea>
     stats.style.display = "block";
     var parts = [
       charCount + " karakter", chunkCount + " chunk",
-      "~$" + estCostUsd + " (estimasi kasar, Gemini 2.5 Flash TTS)"
+      "~$" + estCostUsd + " (estimasi kasar, Gemini 3.1 Flash TTS)"
     ];
     stats.textContent = parts.join(" · ");
   }
@@ -164,12 +164,12 @@ Teks subtitle di sini..."></textarea>
   cleanedEl.addEventListener("input", function () {
     // Estimasi biaya ringan di klien (karakter saja) tiap kali user revisi --
     // angka pasti (jumlah chunk) baru dari server saat klik "Bersihkan" lagi.
-    // Rumus sama dgn est_cost_usd() server: token teks char/4 * $0.50/1M +
-    // token audio (char/8dtk * 25tok/dtk) * $10/1M.
+    // Rumus sama dgn est_cost_usd() server: token teks char/4 * $1.00/1M +
+    // token audio (char/8dtk * 25tok/dtk) * $20/1M (tarif gemini-3.1-flash-tts-preview).
     if (stats.style.display !== "block") return;
     var n = cleanedEl.value.length;
-    var cost = ((n / 4 / 1e6) * 0.50) + (((n / 8 * 25) / 1e6) * 10.0);
-    stats.textContent = n + " karakter (setelah revisi) · ~$" + cost.toFixed(4) + " (estimasi kasar, Gemini 2.5 Flash TTS)";
+    var cost = ((n / 4 / 1e6) * 1.00) + (((n / 8 * 25) / 1e6) * 20.0);
+    stats.textContent = n + " karakter (setelah revisi) · ~$" + cost.toFixed(4) + " (estimasi kasar, Gemini 3.1 Flash TTS)";
   });
 
   var STAGE_LABEL = {

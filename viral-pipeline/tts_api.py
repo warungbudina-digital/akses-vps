@@ -73,8 +73,8 @@ GCP_LANGUAGE_CODE = "id-ID"
 # HANYA model yg SUDAH diverifikasi nyata (panggilan sungguhan + ffprobe) yg dimasukkan di sini --
 # jangan tambah model lain tanpa tes ulang (voice/model Gemini TTS lain BELUM tentu kompatibel
 # lewat endpoint Cloud TTS yg sama, lihat insiden aiplatform.endpoints.predict 10/12).
-ALLOWED_MODELS = ("gemini-2.5-flash-tts",)
-DEFAULT_MODEL = "gemini-2.5-flash-tts"
+ALLOWED_MODELS = ("gemini-3.1-flash-tts-preview",)  # ganti dari gemini-2.5-flash-tts, keputusan user 10/12
+DEFAULT_MODEL = "gemini-3.1-flash-tts-preview"  # WAJIB suffix "-preview" -- tanpa itu Cloud TTS 400 INVALID_ARGUMENT (diuji nyata)
 # Instruksi gaya bicara (field `prompt` di SynthesisInput, TERPISAH dari `text`) --
 # diuji nyata 10/12: teks IDENTIK durasi 6,43dtk (tanpa) vs 7,56dtk (dengan) -- diterima
 # API & benar2 mengubah delivery, bukan diabaikan diam-diam. Bahasa Inggris utk instruksi
@@ -313,16 +313,17 @@ def group_chunks(sentences, group_size=GROUP_SIZE, hard_cap=HARD_CHAR_CAP):
 
 
 def est_cost_usd(char_count, model_id):
-    """Estimasi KASAR biaya USD Gemini TTS (token teks $0.50/1M + token audio
-    $10/1M, tier gemini-2.5-flash -- lihat memory project_gemini_tts_migration.md).
-    token teks ~= char/4 (rasio umum teks campuran); durasi audio ~= char/8dtk
-    (observasi nyata 10/12: ~8 char/dtk suara Achernar id-ID); token audio =
-    durasi*25 (dokumentasi resmi Google: 25 token/dtk audio). Dibulatkan,
-    BUKAN tagihan pasti -- hanya estimasi tampilan utk user."""
+    """Estimasi KASAR biaya USD Gemini TTS (token teks $1.00/1M + token audio
+    $20/1M, tier gemini-3.1-flash-tts-preview -- 2x tarif gemini-2.5-flash-tts
+    lama, lihat memory project_gemini_tts_migration.md). token teks ~= char/4
+    (rasio umum teks campuran); durasi audio ~= char/8dtk (observasi nyata
+    10/12: ~8 char/dtk suara Enceladus id-ID); token audio = durasi*25
+    (dokumentasi resmi Google: 25 token/dtk audio). Dibulatkan, BUKAN tagihan
+    pasti -- hanya estimasi tampilan utk user."""
     text_tokens = char_count / 4
     audio_sec = char_count / 8
     audio_tokens = audio_sec * 25
-    return round(text_tokens / 1_000_000 * 0.50 + audio_tokens / 1_000_000 * 10.0, 4)
+    return round(text_tokens / 1_000_000 * 1.00 + audio_tokens / 1_000_000 * 20.0, 4)
 
 
 def _chunk_hash(model_id, voice_name, style_prompt, text):
