@@ -71,7 +71,8 @@ BIND = os.getenv("REMOTION_API_BIND", "172.19.0.1")
 PORT = int(os.getenv("REMOTION_API_PORT", "8100"))
 TOKEN_FILE = os.path.expanduser("~/.config/viral-dashboard/credentials.env")  # SAMA token, jgn bikin key baru
 
-ACTIVE_STATES = {"dispatching", "rendering", "downloading_artifact", "muxing_audio", "pushing_rn7"}
+ACTIVE_STATES = {"dispatching", "rendering", "downloading_artifact", "muxing_audio",
+                  "muxing_narration", "pushing_rn7"}
 
 SFX_CACHE_N = 2  # kandidat per kategori yg dipertahankan di cache utk auto-mux (just-in-time)
 
@@ -138,6 +139,12 @@ def _status_path(nid):
 
 def _mp4_path(nid):
     return os.path.join(_job_dir(nid), f"job-{nid}.repro.mp4")
+
+
+def _narration_path(nid):
+    """Konvensi nama tetap dari tts_api.py/ElevenLabs -- JANGAN cocok file
+    `.OLD-*` (versi lama yg sengaja disisihkan, lihat reproductions/job-10/tts/)."""
+    return os.path.join(REPRO_DIR, f"job-{nid}", "tts", f"job-{nid}-narration-elevenlabs.mp3")
 
 
 def _read_json(path, default=None):
@@ -410,6 +417,162 @@ def _apply_sfx(nid, status):
         log(f"[{jid}] sfx: exception tak terduga (dilewati, video senyap tetap dipush): {e!r}"[:500])
 
 
+def _narration_precheck(nid, status):
+    """Validasi SINKRON (nol side-effect) dipanggil endpoint SEBELUM thread
+    background dimulai -- supaya respons 4xx langsung & status.json TAK
+    disentuh kalau precondition gagal (dulu: mp3 hilang bikin status "done"
+    yg sehat ketimpa "error" krn validasi baru ketahuan DI DALAM thread).
+    Dipanggil lagi di awal _apply_narration() sbg defense-in-depth. Return
+    pesan error (str) atau None kalau lolos."""
+    if status.get("narration_muxed"):
+        return ("narasi SUDAH termux di video ini sebelumnya -- klik lagi akan "
+                 "menumpuk narasi kedua (gema). Render ulang dulu kalau mau ganti narasi.")
+    if not os.path.isfile(_narration_path(nid)):
+        return f"file narasi tak ada: {_narration_path(nid)}"
+    if not os.path.isfile(_mp4_path(nid)) and not status.get("rn7_path"):
+        return "video lokal tak ada & rn7_path kosong -- job ini belum pernah selesai"
+    return None
+
+
+def _apply_narration(nid, status):
+    """Tahap OPSIONAL, dipicu MANUAL dari dashboard (tombol terpisah di
+    input_remotion.html, endpoint /apply-narration) -- BUKAN bagian otomatis
+    _run_render. Alasan manual (beda dari _apply_sfx yg otomatis): file narasi
+    ElevenLabs disiapkan lewat proses terpisah (tts_api.py/inputsrt.html,
+    kadang direvisi beberapa kali -- lihat *.OLD-*.mp3 di reproductions/job-10/
+    tts/), jarang siap PAS saat render dipicu. User klik sendiri begitu file
+    narasi final ada, sama pola /retry.
+
+    Beda dari _apply_sfx (fail-open, SFX cuma bonus): narasi BUKAN bonus --
+    gagal verifikasi durasi video/audio -> DIBATALKAN, mp4 asli (SFX only)
+    tak disentuh, caller dapat (False, alasan) jelas.
+
+    Return (ok: bool, message: str)."""
+    jid = f"job-{nid}"
+    precheck_err = _narration_precheck(nid, status)
+    if precheck_err:
+        return False, precheck_err
+    narration_path = _narration_path(nid)
+
+    # Video lokal biasanya SUDAH DIHAPUS oleh _push_to_rn7 (local_mp4_path=None)
+    # -- tarik ulang dari RN7 dulu kalau belum ada, byte-exact thd local_size_bytes
+    # tercatat (gotcha adb besar: exec-out bisa truncate senyap, lihat memori
+    # project_seal_rn7_audit.md).
+    video_path = _mp4_path(nid)
+    if not os.path.isfile(video_path):
+        rn7_path = status.get("rn7_path")
+        if not rn7_path:
+            return False, "video lokal tak ada & rn7_path kosong -- job ini belum pernah selesai"
+        # Pull + mux butuh video asli + file ditarik + file hasil mux hidup
+        # bersamaan sesaat (~3x local_size_bytes puncaknya) -- cek longgar 2x
+        # cukup krn video asli dihapus stlh _push_to_rn7 sukses biasanya,
+        # TAPI disk hub tipis (lihat DISK_FLOOR_MB), mending gagal di sini
+        # drpd ffmpeg mogok separuh jalan nanti.
+        need_mb = ((status.get("local_size_bytes") or 0) * 2) / 1024 / 1024
+        avail_mb = _disk_avail_mb()
+        if avail_mb - need_mb < DISK_FLOOR_MB:
+            return False, f"disk hub {avail_mb}MB, mux narasi butuh ~{need_mb:.0f}MB -- di bawah floor {DISK_FLOOR_MB}MB"
+        udid = prf.resolve_udid(RN7_CONTAINER, RN7_IP)
+        if not udid:
+            return False, "RN7 tak terjangkau adb -- coba lagi nanti"
+        tmp_pull = video_path + ".pulled-tmp"
+        pull_timeout = max(300, int((status.get("local_size_bytes") or 0) / (256 * 1024)))
+        rc, msg = prf.adb_pull(RN7_CONTAINER, udid, rn7_path, tmp_pull, timeout=pull_timeout)
+        ok_size = os.path.isfile(tmp_pull) and os.path.getsize(tmp_pull) > 0
+        expected_size = status.get("local_size_bytes")
+        if rc != 0 or not ok_size:
+            if os.path.isfile(tmp_pull):
+                os.remove(tmp_pull)
+            return False, f"gagal tarik video dari RN7 (rc={rc}): {msg}"
+        if expected_size and os.path.getsize(tmp_pull) != expected_size:
+            os.remove(tmp_pull)
+            return False, (f"ukuran video tertarik {os.path.getsize(tmp_pull)} byte != "
+                            f"{expected_size} byte tercatat -- pull gagal/korup, coba lagi")
+        os.replace(tmp_pull, video_path)
+        log(f"[{jid}] narasi: video ditarik ulang dari RN7 ({os.path.getsize(video_path)} bytes)")
+
+    status.update(state="muxing_narration", message="Menyisipkan narasi (dipicu manual dari dashboard)...")
+    _write_status(nid, status)
+
+    AFMT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    muxed_path = video_path + ".narrated.mp4"
+    cmd = ["ffmpeg", "-y", "-i", video_path, "-i", narration_path,
+           "-filter_complex",
+           f"[0:a]{AFMT},volume=0.7[bg];[1:a]{AFMT},volume=1.0[fg];"
+           f"[bg][fg]amix=inputs=2:normalize=0:dropout_transition=0:duration=longest[aout]",
+           "-map", "0:v", "-map", "[aout]",
+           "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+           "-movflags", "+faststart", muxed_path]
+    # Diukur NYATA job-10 (60897 frame/30fps=2029.9dtk): mux ~210dtk vs floor
+    # lama 300dtk (size-based, 428MB/2MB=214) -- 70% budget terpakai, NYARIS utk
+    # video skala ini, bakal GAGAL utk video lbh panjang. Skala dari DURASI
+    # (audio re-encode mendominasi, bukan size file) + margin 2x diukur.
+    props_meta = status.get("props_meta") or {}
+    total_frames = props_meta.get("total_frames")
+    fps = props_meta.get("fps") or 30
+    total_sec = (total_frames / fps) if total_frames else 2000
+    ffmpeg_timeout = max(600, int(2 * total_sec))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=ffmpeg_timeout)
+    except subprocess.TimeoutExpired:
+        if os.path.isfile(muxed_path):
+            os.remove(muxed_path)
+        return False, f"ffmpeg timeout >{ffmpeg_timeout}s"
+    if r.returncode != 0 or not os.path.isfile(muxed_path) or os.path.getsize(muxed_path) == 0:
+        if os.path.isfile(muxed_path):
+            os.remove(muxed_path)
+        return False, f"ffmpeg mux gagal (rc={r.returncode}): {(r.stderr or '').strip()[-500:]}"
+
+    # Gate WAJIB (bukan cuma exit=0 ffmpeg -- lihat feedback_kegagalan_menyamar_sukses):
+    # durasi video vs audio hasil mux harus dekat, else video/narasi "sukses" tp kepotong senyap.
+    def _dur(path, stream):
+        rr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", stream,
+                              "-show_entries", "stream=duration", "-of",
+                              "default=noprint_wrappers=1:nokey=1", path],
+                             capture_output=True, text=True, timeout=30)
+        try:
+            return float(rr.stdout.strip())
+        except (ValueError, TypeError):
+            return None
+
+    vdur = _dur(muxed_path, "v:0")
+    adur = _dur(muxed_path, "a:0")
+    if vdur is None or adur is None or abs(vdur - adur) > 0.5:
+        os.remove(muxed_path)
+        return False, f"verifikasi durasi gagal: video={vdur} audio={adur} (selisih >0.5dtk)"
+
+    # Gate WAJIB kedua: durasi cocok TAK membuktikan narasi NYATA ada di track
+    # (mp3 sumber bisa senyap/korup, amix tetap "sukses" durasi-wise) --
+    # volumedetect 3 jendela tersebar (15/50/85% durasi) mean_volume harus di
+    # atas floor WAJAR (narasi kontinu job-10 terverifikasi -19 s/d -20dB;
+    # SFX-doang/jeda bisa serendah -91dB -- lihat project_remotion_studio_render_pipeline.md).
+    def _mean_volume(path, start, dur=30):
+        rr = subprocess.run(["ffmpeg", "-ss", str(max(0, start)), "-t", str(dur), "-i", path,
+                              "-vn", "-af", "volumedetect", "-f", "null", "-"],
+                             capture_output=True, text=True, timeout=60)
+        m = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", rr.stderr or "")
+        return float(m.group(1)) if m else None
+
+    MEAN_VOLUME_FLOOR_DB = -35.0
+    windows = sorted({max(0, min(int(vdur * f), max(0, vdur - 31))) for f in (0.15, 0.5, 0.85)})
+    levels = [(t, _mean_volume(muxed_path, t)) for t in windows]
+    bad = [(t, db) for t, db in levels if db is None or db < MEAN_VOLUME_FLOOR_DB]
+    if bad:
+        os.remove(muxed_path)
+        return False, (f"verifikasi volumedetect gagal di {len(bad)}/{len(levels)} jendela "
+                        f"(< {MEAN_VOLUME_FLOOR_DB}dB, narasi mungkin senyap/korup): {levels}")
+    log(f"[{jid}] narasi: volumedetect {len(levels)} jendela OK: {levels}")
+
+    os.replace(muxed_path, video_path)
+    status["local_mp4_path"] = video_path
+    status["local_size_bytes"] = os.path.getsize(video_path)
+    status["narration_muxed"] = True
+    status["narration_source"] = narration_path
+    _write_status(nid, status)
+    log(f"[{jid}] narasi termux ({status['local_size_bytes']} bytes, durasi v={vdur:.1f}/a={adur:.1f}dtk)")
+    return True, "narasi berhasil dimux, mengirim ulang ke RN7..."
+
+
 def _push_to_rn7(nid, status):
     """Tahap 4 -- dipisah dari _run_render supaya bisa dipanggil ulang sendiri
     oleh /retry tanpa render ulang (mp4 lokal sudah ada)."""
@@ -662,14 +825,26 @@ def _recover_interrupted():
     """Service restart di tengah run -> state aktif nyangkut selamanya (tak ada
     thread yg nulis update lagi). Tandai 'interrupted', TAPI run_id/local_mp4_path
     TETAP disimpan (beda dari manual_fetch_api.py) supaya /retry bisa resume
-    cerdas, bukan cuma suruh submit ulang dari nol."""
+    cerdas, bukan cuma suruh submit ulang dari nol.
+
+    `muxing_narration` DIKECUALIKAN dari pola 'interrupted' biasa -- `_retry()`
+    punya `can_resume_run` yg akan panggil `_resume_from_run()` (unduh ULANG
+    artifact GHA lama + push) kalau run_id tersimpan, yg artinya PUSH ULANG
+    VIDEO SENYAP (pra-narasi) ketimpa ke RN7 tanpa sadar. Map ke state='error'
+    + error_stage='muxing_narration' supaya dashboard nunjuk tombol 'Mux Narasi'
+    (retry yg BENAR: ulang mux, bukan resume render)."""
     for sf in glob.glob(os.path.join(REPRO_DIR, "job-*", "remotion", "job-*.remotion-status.json")):
         st = _read_json(sf)
         if st and st.get("state") in ACTIVE_STATES:
-            st["state"] = "interrupted"
-            st["message"] = "Service remotion-api restart di tengah run -- klik Retry utk melanjutkan."
+            if st.get("state") == "muxing_narration":
+                st["state"] = "error"
+                st["error_stage"] = "muxing_narration"
+                st["message"] = "Service restart di tengah mux narasi -- klik Mux Narasi lagi utk mengulang."
+            else:
+                st["state"] = "interrupted"
+                st["message"] = "Service remotion-api restart di tengah run -- klik Retry utk melanjutkan."
             json.dump(st, open(sf, "w"), ensure_ascii=False, indent=2)
-            log("recover: tandai interrupted ->", sf)
+            log("recover: tandai", st["state"], "->", sf)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -715,6 +890,55 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"ok": False, "error": "Job ID tak valid"}); return
             code, obj = _retry(nid)
             self._send(code, obj); return
+
+        m = re.match(r"^/api/remotion/jobs/([^/]+)/apply-narration$", path)
+        if m:
+            nid = norm_id(m.group(1))
+            if not nid:
+                self._send(400, {"ok": False, "error": "Job ID tak valid"}); return
+            status = _read_json(_status_path(nid))
+            if status is None:
+                self._send(404, {"ok": False, "error": "belum ada run utk job ini"}); return
+            # Precheck SINKRON dulu (nol side-effect) -- 4xx langsung, status.json
+            # job yg sehat (mis. "done") TAK ketimpa "error" krn mp3 ternyata
+            # belum ada. Dicek lagi di dalam _apply_narration sbg defense-in-depth.
+            precheck_err = _narration_precheck(nid, status)
+            if precheck_err:
+                self._send(400, {"ok": False, "error": precheck_err}); return
+            with _lock:
+                if _busy["job_id"] is not None:
+                    self._send(409, {"ok": False, "error": f"job-{_busy['job_id']} sedang proses, tunggu selesai."}); return
+                _busy["job_id"] = nid
+
+            # State ditulis SEBELUM thread mulai (bukan di dalam _apply_narration
+            # stlh pull RN7 selesai) -- dulu poll dashboard pertama stlh klik
+            # tombol masih lihat state "done" LAMA, renderStatus() JS anggap
+            # "tak lagi jalan", timer poll berhenti, tombol balik muncul
+            # seolah nol terjadi walau thread SUNGGUH jalan di background.
+            status.update(state="muxing_narration", error_stage=None,
+                           message="Menarik video dari RN7 (kalau perlu) & menyiapkan mux narasi...")
+            _write_status(nid, status)
+
+            def _run_narration():
+                try:
+                    ok, msg = _apply_narration(nid, status)
+                    if ok:
+                        _push_to_rn7(nid, status)
+                    else:
+                        status.update(state="error", error_stage="muxing_narration", message=msg)
+                        _write_status(nid, status)
+                        log(f"[job-{nid}] ERROR @ muxing_narration: {msg}")
+                except Exception as e:
+                    status.update(state="error", error_stage="muxing_narration",
+                                  message=f"exception tak terduga: {e!r}"[:500])
+                    _write_status(nid, status)
+                    log(f"[job-{nid}] ERROR @ muxing_narration (exception): {e!r}"[:500])
+                finally:
+                    with _lock:
+                        _busy["job_id"] = None
+            t = threading.Thread(target=_run_narration, daemon=True)
+            t.start()
+            self._send(202, {"ok": True, "message": "Memulai mux narasi (background)..."}); return
 
         m = re.match(r"^/api/remotion/jobs/([^/]+)/render$", path)
         if not m:

@@ -53,6 +53,7 @@
   </form>
   <div id="msg"></div>
   <button type="button" id="retryBtn" class="secondary" style="display:none;">Retry</button>
+  <button type="button" id="narrationBtn" class="secondary" style="display:none;">Mux Narasi (file narasi ElevenLabs)</button>
 
   <details>
     <summary>Token akses</summary>
@@ -73,6 +74,7 @@
   var scenespecEl = document.getElementById("scenespecJson");
   var btn = document.getElementById("btn");
   var retryBtn = document.getElementById("retryBtn");
+  var narrationBtn = document.getElementById("narrationBtn");
   var msg = document.getElementById("msg");
   var pollTimer = null;
 
@@ -93,6 +95,7 @@
     rendering: "Render berjalan di GitHub Actions...",
     downloading_artifact: "Render selesai, mengunduh video...",
     muxing_audio: "Menyisipkan sound effect otomatis...",
+    muxing_narration: "Menyisipkan narasi (manual)...",
     pushing_rn7: "Mengirim video ke RN7 via adb...",
     done: "Selesai",
     paused_rn7_offline: "RN7 tak terjangkau, video tersimpan sementara",
@@ -114,8 +117,15 @@
       (st.state === "error" && st.error_stage === "pushing_rn7");
     retryBtn.style.display = showRetry ? "block" : "none";
 
+    var showNarration = (st.state === "done" && !st.narration_muxed) ||
+      (st.state === "error" && st.error_stage === "muxing_narration");
+    narrationBtn.style.display = showNarration ? "block" : "none";
+    narrationBtn.textContent = (st.state === "error" && st.error_stage === "muxing_narration")
+      ? "Coba lagi Mux Narasi" : "Mux Narasi (" + (st.job_id || "job") + "-narration-elevenlabs.mp3)";
+
     var stillRunning = (st.state === "dispatching" || st.state === "rendering" ||
-      st.state === "downloading_artifact" || st.state === "muxing_audio" || st.state === "pushing_rn7");
+      st.state === "downloading_artifact" || st.state === "muxing_audio" ||
+      st.state === "muxing_narration" || st.state === "pushing_rn7");
     if (!stillRunning && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -221,6 +231,31 @@
       })
       .catch(function (e) {
         retryBtn.disabled = false;
+        showMsg("Gagal kontak server: " + e, "err");
+      });
+  });
+
+  narrationBtn.addEventListener("click", function () {
+    var jobId = jobIdEl.value.trim();
+    var token = tokenEl.value.trim();
+    if (!jobId || !token) return;
+    narrationBtn.disabled = true;
+    fetch("/api/remotion/jobs/" + encodeURIComponent(jobId) + "/apply-narration", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + token }
+    }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+      .then(function (res) {
+        narrationBtn.disabled = false;
+        if (res.status === 202 && res.body.ok) {
+          showMsg(res.body.message || "Memulai mux narasi...", "info");
+          btn.disabled = true; btn.textContent = "Render & kirim ke RN7";
+          startPoll(jobId, token);
+        } else {
+          showMsg((res.body && res.body.error) || "Gagal mux narasi.", "err");
+        }
+      })
+      .catch(function (e) {
+        narrationBtn.disabled = false;
         showMsg("Gagal kontak server: " + e, "err");
       });
   });

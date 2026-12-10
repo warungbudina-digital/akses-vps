@@ -126,6 +126,24 @@ def adb_push(container, udid, local, remote, dry_run, timeout=300):
         return 1, repr(e)[:200]
 
 
+def adb_pull(container, udid, remote, local, timeout=300):
+    """Kebalikan adb_push() -- `adb exec-out cat <remote>` dgn stdout diarahkan
+    LANGSUNG ke file handle biner (bukan capture_output=True+text=True spt
+    adb() di atas, yg akan korup byte mp4 lewat decode teks). Dipakai
+    remotion_api.py._apply_narration() utk narik video yg sudah terpush
+    (local_mp4_path sudah dihapus oleh _push_to_rn7) sblm mux narasi manual."""
+    try:
+        with open(local, "wb") as f:
+            r = subprocess.run(
+                ["docker", "exec", container, "adb", "-s", udid, "exec-out", "cat", remote],
+                stdout=f, stderr=subprocess.PIPE, timeout=timeout)
+        return r.returncode, (r.stderr or b"").decode(errors="replace").strip()
+    except subprocess.TimeoutExpired:
+        return 1, f"timeout {timeout}s"
+    except Exception as e:
+        return 1, repr(e)[:200]
+
+
 def main():
     ap = argparse.ArgumentParser(description="Push klip stok terunduh -> RN7 (gabung folder Seal).")
     ap.add_argument("plans", nargs="+", help="satu/lebih <base>.pexels-plan.json / .pixabay-plan.json")
