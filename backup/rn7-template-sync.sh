@@ -62,9 +62,16 @@ if [ -z "$UDID" ]; then
 fi
 
 mkdir -p "$STAGING"
-RC_OUT="$(rclone copy gfootage:raw-template/ "$STAGING" --stats-one-line 2>&1)"
+# rclone sync (BUKAN copy, lihat insiden 11/12 memori project_rn7_markor_gdrive_sync.md):
+# copy cuma nambah/update, nol hapus file lokal yg sudah hilang dari remote --
+# job yg dihapus dari Gdrive tetap nyangkut di staging ini TANPA batas waktu,
+# lalu diulang tar+push ke RN7 TIAP cron tick (30mnt), bikin reset job
+# "kembali hidup" sendiri walau sumbernya sudah kosong. sync menyamakan
+# staging 1:1 ke Gdrive tiap tick, jadi penghapusan di Gdrive ikut hilang di
+# sini juga (dan otomatis tak lagi ter-push ke RN7 di run berikutnya).
+RC_OUT="$(rclone sync gfootage:raw-template/ "$STAGING" --stats-one-line 2>&1)"
 RC_RC=$?
-log "rclone copy rc=$RC_RC: $RC_OUT"
+log "rclone sync rc=$RC_RC: $RC_OUT"
 if [ "$RC_RC" -ne 0 ]; then
   log "rclone gagal -- lewati push, coba lagi siklus berikutnya."
   exit 0
