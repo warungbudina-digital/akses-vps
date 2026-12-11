@@ -45,9 +45,21 @@ skor (bisa basi lebih cepat drpd docstring yang di-commit bersama kode).
 ## Jadwal cron (hub, WITA)
 ```
 11:10 / 14:10 / 17:10   social-trend-cron.sh (../social-analytics/)   scrape IG+YT -> trend.social_*
-13:20 / 16:20           scorecard-cron.sh                            viral_scorecard -> trend.viral_score
+13:20 / 16:20           scorecard-cron.sh    ⛔ NONAKTIF 11/12 (lihat di bawah)
    tiap 10mnt            analyzer-pipeline-trigger.sh (existing)       drain enqueue analyzer .50 saat .50 aktif
 ```
+
+**⛔ 2026-12-11: `scorecard-cron.sh` DINONAKTIFKAN** (crontab dikomentari
+`#SCORECARD-NONAKTIF-20261211-...#`, `boot-catchup.sh` ikut dikomentari) — bukan dihapus,
+bisa dinyalakan ulang kapan saja. Akar: `analyzer_ir()` auto re-`enqueue.py` post akun
+sendiri (`trend.social_post`, nol expiry) kalau `media.video_analysis` tak ketemu
+match. User pernah hapus manual baris `media.video_ingest`/`video_analysis` utk
+3 post lama (anggap "sudah dianalisa, boleh dibersihkan") — cron ini malah
+mendeteksinya sbg "belum dianalisa" & diam-diam re-enqueue+re-analisa ulang jadi
+job BARU (job-16/17/18 dari job-12/13/14 lama). **Konsekuensi nonaktif:** `trend.
+viral_score` (skor zona 🟢🟡🔴, laporan Telegram mingguan) BERHENTI terisi sampai
+dinyalakan lagi — ini bukan cuma matikan resurrection, scoring JUGA ikut mati krn
+1 script yg sama. Detail lengkap: memori `project_rn7_markor_gdrive_sync.md`.
 
 ## File tersisa di folder ini
 | File | Tugas |

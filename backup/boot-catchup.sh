@@ -31,7 +31,11 @@ echo "[$(ts)] ===== boot-catchup MULAI =====" >>"$LOG"
 
 run "social-trend (data+laporan mingguan Senin)" "$HOME/akses-vps/social-analytics/social-trend-cron.sh"
 run "social-trend-healthcheck" env ST_ALERT=1 ST_BRIEF=1 "$HOME/akses-vps/social-analytics/social-trend-healthcheck.sh"
-run "viral-scorecard" "$HOME/akses-vps/scraper-worker/scorecard-cron.sh"
+#NONAKTIF-20261211# viral_scorecard auto-reenqueue post akun sendiri yg analisanya
+#NONAKTIF-20261211# dihapus manual (trend.social_post nol expiry -> resurrect selalu
+#NONAKTIF-20261211# terjadi, lihat memori project_rn7_markor_gdrive_sync.md). Scoring
+#NONAKTIF-20261211# trend.viral_score (Telegram mingguan) ikut berhenti sampai dinyalakan lagi.
+#NONAKTIF-20261211# run "viral-scorecard" "$HOME/akses-vps/scraper-worker/scorecard-cron.sh"
 run "vault-check (.61 sesi login)" "$HOME/akses-vps/vault/vault-check.sh" 7
 run "browser-health-report (.60)" "$HOME/akses-vps/backup/browser-health-report.sh"
 run "pi-health-report" "$HOME/akses-vps/backup/pi-health-report.sh"
