@@ -85,6 +85,15 @@ if [ $? -ne 0 ]; then
   exit 0
 fi
 
+# Hapus dulu isi tujuan di RN7 sebelum push (BUKAN cuma push biasa, lihat
+# insiden 12/12 memori project_rn7_markor_gdrive_sync.md): adb push itu
+# ADDITIVE ONLY, nol hapus file RN7 yg sudah tak ada di staging -- staging
+# sendiri sudah benar jadi mirror 1:1 Gdrive (rclone sync, fix 11/12), tapi
+# tanpa rm ini file basi yg sudah dihapus dari Gdrive akan nyangkut
+# SELAMANYA di RN7 walau sync berikutnya jalan sempurna. rm lalu push
+# ulang = push jadi mirror juga, konsisten filosofi "sync" skrip ini.
+docker exec -i "$ADB_CTR" adb -s "$UDID" shell "rm -rf '$DST_DIR'" >/dev/null 2>&1
+
 PUSH_OUT="$(docker exec -i "$ADB_CTR" adb -s "$UDID" push "$CTR_TMP/." "$DST_DIR" 2>&1)"
 PUSH_RC=$?
 docker exec -i "$ADB_CTR" rm -rf "$CTR_TMP" >/dev/null 2>&1
