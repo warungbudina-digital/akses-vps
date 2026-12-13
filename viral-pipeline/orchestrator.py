@@ -227,18 +227,27 @@ def download(job):
 
 
 def fetch_title(job, dbvps_relpath):
-    """Judul asli video (sidecar .info.json yg ditulis yt-dlp di download()) --
-    utk nama file raw-footage Gdrive. Best-effort PENUH: gagal baca/parse ->
-    string kosong (safe_name() punya fallback 'untitled'), TAK PERNAH
-    menggagalkan job -- judul cuma kosmetik nama file, bukan data kritis."""
+    """Judul ASLI + nama channel/uploader ASLI video (sidecar .info.json yg
+    ditulis yt-dlp di download()) -- balikkan (title, source_name). title utk
+    nama file raw-footage Gdrive; source_name (field 'channel', fallback
+    'uploader') diteruskan ke build_reproduction() -> ir_to_vn.py --source-name
+    utk atribusi pihak-ketiga yg jelas di rewrite Gemini (permintaan user
+    13/12: sebagian besar sumber = kanal berita spt Forbes/Kompas TV, lihat
+    [[project_gemini_rewrite_caption]]). Best-effort PENUH: gagal baca/parse ->
+    ("", "") (safe_name() punya fallback 'untitled', ir_to_vn.py fallback
+    framing generik), TAK PERNAH menggagalkan job -- keduanya cuma kosmetik/
+    bantu, bukan data kritis."""
     info_path = re.sub(r"\.[^.]+$", ".info.json", dbvps_relpath)
     try:
         r = ssh_db(f"cd {DBVPS_TOOLS} && cat {shlex.quote(info_path)} 2>/dev/null", timeout=15)
         if r.returncode == 0 and r.stdout.strip():
-            return json.loads(r.stdout).get("title") or ""
+            info = json.loads(r.stdout)
+            title = info.get("title") or ""
+            source_name = info.get("channel") or info.get("uploader") or ""
+            return title, source_name
     except Exception:
         pass
-    return ""
+    return "", ""
 
 def stream_to_c50(job, dbvps_relpath):
     jid = job["id"]
@@ -287,7 +296,7 @@ def write_result(job, data):
         return f"tulis hasil gagal: {r.stderr.strip()[:300]}"
     return None
 
-def build_reproduction(job, analysis, cpath=None):
+def build_reproduction(job, analysis, cpath=None, source_name=None):
     """Panggil ir_to_vn.py LOKAL (akses-vps) supaya tiap job SEKALIAN
     hasilkan cetak-biru reproduksi VN (.srt/.vn-blueprint.json/.cutlist.txt/
     .vn-recipe.md/.segments.json/.story-script.md) -- bukan cuma tersimpan
@@ -300,7 +309,13 @@ def build_reproduction(job, analysis, cpath=None):
     --rescore-video-path SUPAYA ir_to_vn.py bisa rescore highlighted_word thd
     subtitle hasil rewrite Gemini SELAMA video masih ada -- cleanup() (hapus
     video dari .50) baru dipanggil main() SETELAH fungsi ini, jadi video
-    dijamin masih ada saat ir_to_vn.py jalan."""
+    dijamin masih ada saat ir_to_vn.py jalan.
+
+    source_name (dari fetch_title(), channel/uploader yt-dlp -- mis. 'Forbes',
+    'Kompas TV') diteruskan sbg --source-name KALAU terisi, supaya rewrite
+    Gemini di ir_to_vn.py bisa atribusi pihak-ketiga yg jelas (permintaan
+    user 13/12, lihat [[project_gemini_rewrite_caption]]). Kosong = argumen
+    dilewati sama sekali (ir_to_vn.py fallback framing generik sendiri)."""
     jid = job["id"]
     outdir = os.path.join(REPRO_DIR, f"job-{jid}")
     base = os.path.join(outdir, f"job-{jid}")
@@ -334,6 +349,8 @@ def build_reproduction(job, analysis, cpath=None):
     # ini, cuma 'en' persis spt dipilih di kolom "Bahasa audio" input.html.
     if job.get("language") == "en":
         cmd += ["--translate-to", "id"]
+    if source_name:
+        cmd += ["--source-name", source_name]
     r = sh_safe(cmd, timeout=600)
     if r.returncode != 0:
         log(f"  (ir_to_vn.py gagal utk job {jid}, analisa TETAP tersimpan di DB, cuma bonus reproduksi dilewati):",
@@ -633,7 +650,7 @@ def main():
             if err:
                 log("  x download:", err); fail_job(job, err); fail += 1; continue
             log("  downloaded:", relpath)
-            title = fetch_title(job, relpath)   # best-effort, boleh kosong ("")
+            title, source_name = fetch_title(job, relpath)   # best-effort, boleh kosong ("")
             cpath, err = stream_to_c50(job, relpath)
             if err:
                 log("  x stream:", err); fail_job(job, err); cleanup(job["id"]); fail += 1; continue
@@ -644,7 +661,7 @@ def main():
             werr = write_result(job, data)
             if werr:
                 log("  x write:", werr); fail_job(job, werr); cleanup(job["id"]); fail += 1; continue
-            outdir = build_reproduction(job, data["analysis"], cpath)   # best-effort, tak pernah gagalkan job
+            outdir = build_reproduction(job, data["analysis"], cpath, source_name)   # best-effort, tak pernah gagalkan job
             if outdir:
                 write_title_md(job, outdir)                      # best-effort, tak pernah gagalkan job
                 fetch_and_push_footage(job, outdir)              # best-effort, tak pernah gagalkan job

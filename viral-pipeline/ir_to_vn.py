@@ -16,11 +16,20 @@ Output (4 berkas + ringkasan ke stdout):
 
 Sebelum .srt/.story-script ditulis, teks subtitle (whisper, kata-demi-kata
 dari video sumber) DITULIS ULANG via Gemini (gemini_common.py) -- restrukturisasi
-kalimat + bingkai ulang klaim orang-pertama jadi sudut-pandang pihak ketiga
-("menurut video ini..."), BUKAN cuma ganti sinonim. Best-effort: kalau
-~/.config/gemini/credentials.env belum diisi atau API gagal, teks ASLI
-dipakai + WARNING ke stderr (job TAK pernah gagal gara-gara ini). Nonaktifkan
-sementara dgn --no-gemini-rewrite.
+kalimat + bingkai ulang klaim orang-pertama/identitas reporter-asli jadi
+sudut-pandang pihak ketiga BER-ATRIBUSI ("Forbes melaporkan...", "menurut
+laporan Kompas TV..." -- lihat --source-name), BUKAN cuma ganti sinonim.
+Keputusan 13/12 (sumber video sebagian besar kanal berita spt Forbes/Kompas
+TV -- mempertajam logika ini AGAR narasi TAK terdengar seperti liputan asli/
+kreator asli bicara sendiri): fabrikasi fakta/kutipan DILARANG eksplisit,
+kutipan langsung diubah jadi tidak-langsung, baris CTA/sign-off tanpa info
+JANGAN dikosongkan (ganti jembatan netral). Ini MEMPERKECIL risiko narasi
+(impersonasi/klaim liputan asli/misatribusi) -- TAK membuat pemakaian ulang
+rekaman sumbernya otomatis "aman" dari klaim hak cipta/Content ID/kebijakan
+reused-content YouTube, itu soal visual+audio asli, bukan soal framing teks.
+Best-effort: kalau ~/.config/gemini/credentials.env belum diisi atau API
+gagal, teks ASLI dipakai + WARNING ke stderr (job TAK pernah gagal gara-gara
+ini). Nonaktifkan sementara dgn --no-gemini-rewrite.
 
 Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6] [--no-gemini-rewrite]
 """
@@ -44,7 +53,7 @@ ANALYZER = "http://127.0.0.1:9021"
 RESCORE_TIMEOUT = 300
 
 
-def rewrite_segments_gemini(segs, target_lang=None):
+def rewrite_segments_gemini(segs, target_lang=None, source_name=None):
     """Tulis ulang field 'text' tiap segmen subtitle via Gemini, IN-PLACE, SEBELUM
     dipakai build_srt()/build_story_script() -- satu titik suntik, .srt +
     .story-script.md + referensi srt_file di vn-blueprint.json semua otomatis
@@ -58,6 +67,20 @@ def rewrite_segments_gemini(segs, target_lang=None):
     (bukan "normal") krn fallback-nya = teks Inggris nyasar ke narasi akhir,
     beda dari fallback rewrite biasa (teks asli, bahasa tetap sama) yg memang
     harmless.
+
+    source_name (mis. "Forbes", "Kompas TV" -- dari yt-dlp info.json
+    channel/uploader, lihat orchestrator.py fetch_title()): dipakai Gemini
+    KHUSUS saat mengonversi baris self-referential (klaim orang-pertama
+    reporter/presenter ASLI, sign-off, CTA subscribe) jadi framing pihak-
+    ketiga ber-atribusi jelas ("Forbes melaporkan..."). Baris LAIN (faktual,
+    tak menyebut diri si reporter) TAK diinstruksikan menyebut source_name
+    sama sekali -- sengaja TAK dibatasi ke kelompok pertama saja (sign-off
+    reporter di video berita BIASANYA ada di AKHIR, bukan awal, terbukti di
+    job-19/job-22 nyata -- membatasi ke kelompok pertama malah akan melewatkan
+    momen yang justru paling butuh atribusi). Kalau kosong (channel/uploader
+    tak tersedia), fallback framing generik "laporan/sumber ini" -- TAK PERNAH
+    "video ini" (video YANG DIHASILKAN pipeline ini sendiri juga video baru,
+    frasa itu rawan salah rujuk ke video yang SEDANG dibuat, bukan sumbernya).
 
     Per KELOMPOK (bukan per-job): kelompok yang gagal (key absen/HTTP error/
     JSON tak valid/panjang balasan beda) PAKAI TEKS ASLI utk kelompok itu +
@@ -75,6 +98,35 @@ def rewrite_segments_gemini(segs, target_lang=None):
         return 0, len(idx), 0
     done = 0
     failed_groups = 0
+    if source_name:
+        attribution_example = (
+            f"'{source_name} melaporkan...', 'menurut laporan {source_name}...', "
+            f"'disiarkan {source_name}...'"
+        )
+    else:
+        attribution_example = "'menurut laporan ini...', 'sumber ini menyebutkan...'"
+
+    self_ref_rule = (
+        "Kalau sebuah baris memuat klaim orang-pertama ATAU identitas diri milik "
+        "pembuat/reporter/presenter video ASLI -- bukan cuma 'aku'/'channel-ku', tapi "
+        "juga pola berita (mis. 'kami dari [outlet]', sign-off reporter 'Nama Reporter, "
+        "[outlet], [kota]', sapaan pembuka presenter, ajakan subscribe/like) -- ubah jadi "
+        f"sudut pandang pihak ketiga (contoh: {attribution_example}). Baris LAIN yang "
+        "murni faktual (bukan klaim/identitas/sign-off reporter) JANGAN diubah framing-nya "
+        "sama sekali -- JANGAN sisipkan nama sumber di baris yang tak relevan, atribusi "
+        "HANYA muncul di baris yang memang aslinya self-referential itu. Kalau baris "
+        "self-referential itu PURE cuma CTA/sign-off/sapaan tanpa informasi (mis. 'Selamat "
+        "tinggal!', 'jangan lupa subscribe'), JANGAN dikosongkan -- ganti kalimat jembatan "
+        "netral pendek yang menjaga alur (BUKAN tempel ulang CTA aslinya, BUKAN string "
+        "kosong). Kalau baris memuat KUTIPAN LANGSUNG orang yang diwawancarai/disebut "
+        "(bukan reporter/presenter sendiri), ubah jadi kalimat TIDAK LANGSUNG (mis. 'Ia "
+        "menyatakan bahwa...') tanpa mengubah makna kutipan itu."
+    )
+    no_fabrication_rule = (
+        "JANGAN PERNAH menambahkan fakta, angka, nama, kutipan, atau opini yang TIDAK ADA "
+        "di baris asli -- restrukturisasi kalimat, bukan mengarang isi baru."
+    )
+
     for g0 in range(0, len(idx), GEMINI_GROUP_SIZE):
         group_idx = idx[g0:g0 + GEMINI_GROUP_SIZE]
         texts = [segs[i]["text"].strip() for i in group_idx]
@@ -86,10 +138,7 @@ def rewrite_segments_gemini(segs, target_lang=None):
                 f"SEKALIGUS terjemahkan ke bahasa '{target_lang}' yang natural & "
                 "mengalir untuk DIBACAKAN sebagai narasi (bukan terjemahan kata-per-kata "
                 "kaku). Pertahankan nama orang/perusahaan/produk/angka/mata uang APA "
-                "ADANYA (jangan diterjemahkan/diubah). Kalau sebuah baris memuat klaim "
-                "orang-pertama milik pembuat video ASLI (mis. 'aku', 'channel-ku', "
-                "'subscribe channel-ku'), ubah jadi sudut pandang pihak ketiga (mis. "
-                "'menurut video ini...', 'sumber ini menyebut...'). "
+                f"ADANYA (jangan diterjemahkan/diubah). {self_ref_rule} {no_fabrication_rule} "
                 f"JAGA jumlah baris PERSIS {len(texts)} (satu hasil per baris input, "
                 "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
                 + json.dumps(texts, ensure_ascii=False)
@@ -98,10 +147,8 @@ def rewrite_segments_gemini(segs, target_lang=None):
             prompt = (
                 "Kamu editor naskah video. Tulis ULANG tiap baris transkrip berikut "
                 "dengan kata-kata SENDIRI (restrukturisasi kalimat, bukan sekadar "
-                "ganti sinonim) tapi JAGA makna persis sama. Kalau sebuah baris "
-                "memuat klaim orang-pertama milik pembuat video ASLI (mis. 'aku', "
-                "'channel-ku', 'subscribe channel-ku'), ubah jadi sudut pandang "
-                "pihak ketiga (mis. 'menurut video ini...', 'sumber ini menyebut...'). "
+                f"ganti sinonim) tapi JAGA makna persis sama. {self_ref_rule} "
+                f"{no_fabrication_rule} "
                 "PERTAHANKAN BAHASA ASLI tiap baris APA ADANYA (baris Inggris -> tulis "
                 "ulang TETAP dalam Inggris; baris Indonesia -> tetap Indonesia; dst) -- "
                 "JANGAN PERNAH menerjemahkan ke bahasa lain, walau kamu bisa. "
@@ -455,6 +502,11 @@ def main():
                           "bahasa ini (1 panggilan, bukan dua). Dipicu orchestrator.py HANYA saat "
                           "job.language sumber == 'en' (lihat build_reproduction()) -- video sumber "
                           "Indonesia tak pernah lewat jalur ini.")
+    ap.add_argument("--source-name", default=None,
+                     help="nama outlet/channel ASLI video sumber (mis. 'Forbes', 'Kompas TV' -- dari "
+                          "yt-dlp info.json channel/uploader, lihat orchestrator.py fetch_title()). "
+                          "Dipakai rewrite_segments_gemini() utk atribusi pihak-ketiga yang jelas "
+                          "saat baris self-referential dikonversi. Kosong = fallback framing generik.")
     a = ap.parse_args()
     d = json.load(open(a.ir))
     base = a.out or os.path.splitext(a.ir)[0]
@@ -468,7 +520,7 @@ def main():
     orig_overlap = {i: " ".join(_subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0))
                     for i, s in enumerate(scenes)} if a.rescore_video_path else {}
     if segs and not a.no_gemini_rewrite:
-        n_ok, n_asli, n_failed = rewrite_segments_gemini(segs, target_lang=a.translate_to)
+        n_ok, n_asli, n_failed = rewrite_segments_gemini(segs, target_lang=a.translate_to, source_name=a.source_name)
         if n_ok or n_asli:
             suffix = f" (+ terjemahan ke '{a.translate_to}')" if a.translate_to else ""
             print(f"gemini rewrite: {n_ok} segmen ditulis ulang{suffix}, {n_asli} tetap teks asli "
