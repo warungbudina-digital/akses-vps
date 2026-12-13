@@ -325,6 +325,15 @@ def build_reproduction(job, analysis, cpath=None):
     cmd = ["python3", IR_TO_VN, base + ".ir.json", "--out", base]
     if cpath:
         cmd += ["--rescore-video-path", cpath]
+    # (2026-12-13, permintaan user) step "3b": audio sumber Inggris -> rewrite
+    # Gemini SEKALIGUS terjemahkan ke Indonesia (1 panggilan, lihat
+    # rewrite_segments_gemini(target_lang=...) di ir_to_vn.py), supaya .srt/
+    # story-script.md/remotion-props.json pertama job ini JADI Indonesia dari
+    # awal -- bukan nunggu tambal manual pasca-TTS spt job-21/22/23. Gerbang
+    # KETAT (==, bukan truthy): language None/''/'auto'/'id' semua TAK memicu
+    # ini, cuma 'en' persis spt dipilih di kolom "Bahasa audio" input.html.
+    if job.get("language") == "en":
+        cmd += ["--translate-to", "id"]
     r = sh_safe(cmd, timeout=600)
     if r.returncode != 0:
         log(f"  (ir_to_vn.py gagal utk job {jid}, analisa TETAP tersimpan di DB, cuma bonus reproduksi dilewati):",
@@ -334,8 +343,12 @@ def build_reproduction(job, analysis, cpath=None):
     # cuma dicek saat GAGAL -- padahal batch gagal-sebagian itu NORMAL (lihat
     # project_gemini_rewrite_caption.md) dan operator perlu tahu rasionya
     # tiap job, bukan cuma pas semua gagal total.
-    gemini_line = next((ln for ln in (r.stdout or "").splitlines() if ln.startswith("gemini rewrite:")), None)
-    if gemini_line:
+    # TIAP baris (bukan cuma yg pertama) -- job EN punya 2 baris mungkin:
+    # ringkasan rewrite+terjemahan, DAN (kalau ada kelompok gagal) baris
+    # PERINGATAN KERAS terpisah -- yg kedua itu TAK BOLEH tenggelam diam,
+    # beda dari kegagalan rewrite same-language yg memang "normal".
+    gemini_lines = [ln for ln in (r.stdout or "").splitlines() if ln.startswith("gemini rewrite:")]
+    for gemini_line in gemini_lines:
         log(f"  {gemini_line}")
     log(f"  reproduksi VN (story-script + blueprint) tersimpan: {outdir}/")
     return outdir

@@ -44,51 +44,91 @@ ANALYZER = "http://127.0.0.1:9021"
 RESCORE_TIMEOUT = 300
 
 
-def rewrite_segments_gemini(segs):
+def rewrite_segments_gemini(segs, target_lang=None):
     """Tulis ulang field 'text' tiap segmen subtitle via Gemini, IN-PLACE, SEBELUM
     dipakai build_srt()/build_story_script() -- satu titik suntik, .srt +
     .story-script.md + referensi srt_file di vn-blueprint.json semua otomatis
     mewarisi teks yang sudah direvisi (nol duplikasi rewrite di hilir).
 
+    target_lang (mis. "id"): kalau diisi, SEKALIGUS terjemahkan ke bahasa itu
+    dalam prompt YANG SAMA (bukan panggilan Gemini kedua) -- dipicu orchestrator.py
+    cuma saat job.language sumber == "en" (lihat build_reproduction()). BEDA
+    kebijakan gagal dari rewrite same-language biasa: kelompok yg gagal
+    diterjemahkan DICOBA ULANG sekali, dan kalau tetap gagal dilaporkan KERAS
+    (bukan "normal") krn fallback-nya = teks Inggris nyasar ke narasi akhir,
+    beda dari fallback rewrite biasa (teks asli, bahasa tetap sama) yg memang
+    harmless.
+
     Per KELOMPOK (bukan per-job): kelompok yang gagal (key absen/HTTP error/
     JSON tak valid/panjang balasan beda) PAKAI TEKS ASLI utk kelompok itu +
     WARNING stderr, lanjut ke kelompok berikutnya -- nol segmen hilang, nol
     job gagal gara-gara langkah bantu ini. Balikkan (jumlah_ditulis_ulang,
-    jumlah_tetap_asli) utk dilaporkan ke stdout oleh main()."""
+    jumlah_tetap_asli, jumlah_kelompok_gagal) utk dilaporkan ke stdout oleh
+    main()."""
     idx = [i for i, s in enumerate(segs) if (s.get("text") or "").strip()]
     if not idx:
-        return 0, 0
+        return 0, 0, 0
     try:
         api_key, model = gemini_common.load_key()
     except Exception as e:
         print(f"[gemini] rewrite DILEWATI (belum disetup: {e})", file=sys.stderr)
-        return 0, len(idx)
+        return 0, len(idx), 0
     done = 0
+    failed_groups = 0
     for g0 in range(0, len(idx), GEMINI_GROUP_SIZE):
         group_idx = idx[g0:g0 + GEMINI_GROUP_SIZE]
         texts = [segs[i]["text"].strip() for i in group_idx]
-        prompt = (
-            "Kamu editor naskah video. Tulis ULANG tiap baris transkrip berikut "
-            "dengan kata-kata SENDIRI (restrukturisasi kalimat, bukan sekadar "
-            "ganti sinonim) tapi JAGA makna persis sama. Kalau sebuah baris "
-            "memuat klaim orang-pertama milik pembuat video ASLI (mis. 'aku', "
-            "'channel-ku', 'subscribe channel-ku'), ubah jadi sudut pandang "
-            "pihak ketiga (mis. 'menurut video ini...', 'sumber ini menyebut...'). "
-            "PERTAHANKAN BAHASA ASLI tiap baris APA ADANYA (baris Inggris -> tulis "
-            "ulang TETAP dalam Inggris; baris Indonesia -> tetap Indonesia; dst) -- "
-            "JANGAN PERNAH menerjemahkan ke bahasa lain, walau kamu bisa. "
-            f"JAGA jumlah baris PERSIS {len(texts)} (satu rewrite per baris input, "
-            "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
-            + json.dumps(texts, ensure_ascii=False)
-        )
-        try:
-            raw = gemini_common.generate(prompt, api_key, model, json_mode=True)
-            rewritten = json.loads(raw)
-            if not isinstance(rewritten, list) or len(rewritten) != len(texts):
-                got = len(rewritten) if isinstance(rewritten, list) else type(rewritten).__name__
-                raise ValueError(f"panjang/format balasan tak cocok ({got} vs {len(texts)})")
-        except Exception as e:
-            print(f"[gemini] kelompok segmen {g0}-{g0+len(texts)} GAGAL ({e}) -- pakai teks asli.", file=sys.stderr)
+        if target_lang:
+            prompt = (
+                "Kamu editor naskah video DAN penerjemah profesional. Tulis ULANG tiap "
+                "baris transkrip berikut dengan kata-kata SENDIRI (restrukturisasi "
+                "kalimat, bukan sekadar ganti sinonim, JAGA makna persis sama) "
+                f"SEKALIGUS terjemahkan ke bahasa '{target_lang}' yang natural & "
+                "mengalir untuk DIBACAKAN sebagai narasi (bukan terjemahan kata-per-kata "
+                "kaku). Pertahankan nama orang/perusahaan/produk/angka/mata uang APA "
+                "ADANYA (jangan diterjemahkan/diubah). Kalau sebuah baris memuat klaim "
+                "orang-pertama milik pembuat video ASLI (mis. 'aku', 'channel-ku', "
+                "'subscribe channel-ku'), ubah jadi sudut pandang pihak ketiga (mis. "
+                "'menurut video ini...', 'sumber ini menyebut...'). "
+                f"JAGA jumlah baris PERSIS {len(texts)} (satu hasil per baris input, "
+                "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
+                + json.dumps(texts, ensure_ascii=False)
+            )
+        else:
+            prompt = (
+                "Kamu editor naskah video. Tulis ULANG tiap baris transkrip berikut "
+                "dengan kata-kata SENDIRI (restrukturisasi kalimat, bukan sekadar "
+                "ganti sinonim) tapi JAGA makna persis sama. Kalau sebuah baris "
+                "memuat klaim orang-pertama milik pembuat video ASLI (mis. 'aku', "
+                "'channel-ku', 'subscribe channel-ku'), ubah jadi sudut pandang "
+                "pihak ketiga (mis. 'menurut video ini...', 'sumber ini menyebut...'). "
+                "PERTAHANKAN BAHASA ASLI tiap baris APA ADANYA (baris Inggris -> tulis "
+                "ulang TETAP dalam Inggris; baris Indonesia -> tetap Indonesia; dst) -- "
+                "JANGAN PERNAH menerjemahkan ke bahasa lain, walau kamu bisa. "
+                f"JAGA jumlah baris PERSIS {len(texts)} (satu rewrite per baris input, "
+                "urutan sama). Balas HANYA array JSON of string, tanpa teks lain.\n\n"
+                + json.dumps(texts, ensure_ascii=False)
+            )
+        rewritten = None
+        last_err = None
+        attempts = 2 if target_lang else 1  # translate gagal -> coba ulang sekali, beda dari rewrite biasa
+        for attempt in range(attempts):
+            try:
+                raw = gemini_common.generate(prompt, api_key, model, json_mode=True)
+                cand = json.loads(raw)
+                if not isinstance(cand, list) or len(cand) != len(texts):
+                    got = len(cand) if isinstance(cand, list) else type(cand).__name__
+                    raise ValueError(f"panjang/format balasan tak cocok ({got} vs {len(texts)})")
+                rewritten = cand
+                break
+            except Exception as e:
+                last_err = e
+                if attempt + 1 < attempts:
+                    time.sleep(2)
+        if rewritten is None:
+            failed_groups += 1
+            label = "PENTING: terjemahan GAGAL, teks ASLI (belum diterjemahkan) tetap terpakai" if target_lang else "pakai teks asli"
+            print(f"[gemini] kelompok segmen {g0}-{g0+len(texts)} GAGAL ({last_err}) -- {label}.", file=sys.stderr)
             continue
         for i, new_txt in zip(group_idx, rewritten):
             if (new_txt or "").strip():
@@ -96,7 +136,11 @@ def rewrite_segments_gemini(segs):
         done += len(group_idx)
         if g0 + GEMINI_GROUP_SIZE < len(idx):
             time.sleep(1.5)  # jaga rate-limit free-tier antar panggilan
-    return done, len(idx) - done
+    if target_lang and failed_groups:
+        print(f"[gemini] PERINGATAN KERAS: {failed_groups} kelompok GAGAL diterjemahkan ke "
+              f"'{target_lang}' -- story-script.md/.srt job ini CAMPUR bahasa, WAJIB cek manual "
+              "sebelum dipakai sbg sumber TTS.", file=sys.stderr)
+    return done, len(idx) - done, failed_groups
 
 def rescore_keywords(video_path, scene_requests):
     """Panggil /rescore_keywords di .50 (endpoint commit a23d520 tool-analisa-video)
@@ -406,6 +450,11 @@ def main():
                      help="path video DI .50 (/data/input/job-N.ext) -- kalau diisi, scene yg subtitle "
                           "overlap-nya BERUBAH stlh rewrite Gemini di-rescore ulang CLIP thd teks BARU "
                           "(panggil /rescore_keywords, video WAJIB msh ada di .50 -- lihat rescore_keywords())")
+    ap.add_argument("--translate-to", default=None,
+                     help="kode bahasa target (mis. 'id') -- rewrite Gemini SEKALIGUS menerjemahkan ke "
+                          "bahasa ini (1 panggilan, bukan dua). Dipicu orchestrator.py HANYA saat "
+                          "job.language sumber == 'en' (lihat build_reproduction()) -- video sumber "
+                          "Indonesia tak pernah lewat jalur ini.")
     a = ap.parse_args()
     d = json.load(open(a.ir))
     base = a.out or os.path.splitext(a.ir)[0]
@@ -419,10 +468,13 @@ def main():
     orig_overlap = {i: " ".join(_subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0))
                     for i, s in enumerate(scenes)} if a.rescore_video_path else {}
     if segs and not a.no_gemini_rewrite:
-        n_ok, n_asli = rewrite_segments_gemini(segs)
+        n_ok, n_asli, n_failed = rewrite_segments_gemini(segs, target_lang=a.translate_to)
         if n_ok or n_asli:
-            print(f"gemini rewrite: {n_ok} segmen ditulis ulang, {n_asli} tetap teks asli "
+            suffix = f" (+ terjemahan ke '{a.translate_to}')" if a.translate_to else ""
+            print(f"gemini rewrite: {n_ok} segmen ditulis ulang{suffix}, {n_asli} tetap teks asli "
                   f"(cek stderr kalau ada kelompok gagal)")
+        if a.translate_to and n_failed:
+            print(f"gemini rewrite: PERINGATAN {n_failed} kelompok gagal diterjemahkan -- cek stderr.")
 
         # rescore CLIP thd subtitle SUDAH-ditulis-ulang -- highlighted_word
         # analyzer dihitung thd transkrip whisper SEBELUM rewrite ini, jadi

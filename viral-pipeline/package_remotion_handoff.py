@@ -184,8 +184,29 @@ BRIEFING_JOB_SECTION = """
 {ask_text}
 """
 
+BRIEFING_BROLL_SECTION = """
+## 9. Catatan tambahan -- b-roll SUDAH disiapkan (job-data/job-{job_id}.broll.json)
+
+`job-data/job-{job_id}.broll.json` berisi array `broll` yg SIAP di-paste langsung
+jadi nilai `scenespec.json["broll"]` (lihat SCENESPEC.md bagian B-roll) --
+sudah di-resolve ke URL CDN publik hidup (Pexels/Pixabay, HTTPS, sudah dicek
+resolusi/ukuran file) DAN frame-nya SUDAH disinkronkan ke frame-space
+`remotion-props.json` INI (hasil ASR nyata thd audio narasi TTS final, bukan
+estimasi/linear-scale dari video sumber lama). JANGAN hitung ulang query/URL
+footage-nya -- itu sudah dipilih relevan secara topik thd isi narasi tiap
+rentang waktu. Field `query_review` di file itu (kalau ada) cuma metadata
+internal, boleh diabaikan/dibuang saat paste ke scenespec.json.
+
+Tiap entri `broll` sudah berisi `from_frame`/`duration_frames` yg pas
+berdampingan menutup 0..total_frames (nol gap/overlap) -- scenespec kamu
+BOLEH menimpa rentang mana pun dengan scene bertemplate (template scene akan
+tampil DI ATAS b-roll itu, lihat BrollLayer.jsx utk urutan layer), tapi kalau
+suatu rentang tak kamu beri scene, b-roll inilah yang akan tampil sbg latar
+(bukan caption-only polos).
+"""
+
 BRIEFING_SFX_SECTION = """
-## 9. Sound effect (file nyata disediakan, OPSIONAL utk kamu pakai)
+## 10. Sound effect (file nyata disediakan, OPSIONAL utk kamu pakai)
 
 Folder `sfx/` berisi kandidat SFX NYATA dari Freesound (lisensi CC0/Attribution
 saja, lihat `sfx/MANIFEST.md` utk daftar+durasi+kreditnya) yang relevan utk
@@ -278,6 +299,14 @@ def main():
             scenespec_obj = json.loads(scenespec_src.read_text())
         except Exception:
             scenespec_obj = None
+    # b-roll sudah di-resolve (lihat broll_resolve.py / narration_realign.py) --
+    # kalau ada, sertakan APA ADANYA supaya Claude lain tinggal paste ke
+    # scenespec.json["broll"], nol kerja ulang resolve URL/query (lihat
+    # BRIEFING_BROLL_SECTION di bawah).
+    has_broll = copy_if_exists(
+        repro_dir / f"job-{job}.broll.json",
+        work / "job-data" / f"job-{job}.broll.json",
+    )
 
     panduan_dst = work / "job-data" / f"panduan-animasi-job-{job}.md"
     has_panduan = False
@@ -362,11 +391,15 @@ def main():
     )
     if copied_analysis:
         job_facts_lines.append(f"- File analisis mentah hasil .50 tersedia di `analysis/`: {', '.join(copied_analysis)}.")
+    if has_broll:
+        job_facts_lines.append(
+            f"- B-roll SUDAH diresolve & frame-nya sinkron thd props ini: `job-data/job-{job}.broll.json` (lihat §9)."
+        )
     if sfx_entries_by_cat:
         n_files = sum(len(v) for v in sfx_entries_by_cat.values())
         job_facts_lines.append(
             f"- SFX nyata tersedia: {n_files} file lintas {len(sfx_entries_by_cat)} kategori "
-            f"di `sfx/` (lihat §9 + `sfx/MANIFEST.md`) -- opsional, SFX dasar sudah otomatis."
+            f"di `sfx/` (lihat §10 + `sfx/MANIFEST.md`) -- opsional, SFX dasar sudah otomatis."
         )
 
     ask_text = (
@@ -384,6 +417,8 @@ def main():
         .replace("{job_facts}", "\n".join(job_facts_lines))
         .replace("{ask_text}", ask_text)
     )
+    if has_broll:
+        briefing += BRIEFING_BROLL_SECTION.replace("{job_id}", job)
     if sfx_entries_by_cat:
         briefing += BRIEFING_SFX_SECTION.replace("{job_id}", job)
     (work / "BRIEFING.md").write_text(briefing)

@@ -59,6 +59,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import push_raw_footage as prf  # reuse resolve_udid/adb/adb_push -- jangan duplikasi
 
+NARRATION_REALIGN_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "narration_realign.py")
+
 REPRO_DIR = os.path.expanduser("~/viral-pipeline/reproductions")
 CACHE_DIR = os.path.expanduser("~/viral-pipeline/tts-cache")  # PERSISTEN, lintas-job, bukan scratchpad
 RN7_TARGET_BASE = "/sdcard/Movies/voice-audio-recorder"  # folder NYATA yg sudah ada (bukan Seal/)
@@ -460,11 +462,32 @@ def _run_generate(nid, text, model_id):
         log(f"[{jid}] audio final: {local_size} bytes, {duration:.1f}dtk, cache {from_cache}/{len(chunks)} chunk")
 
         _push_to_rn7(nid, status)
+        # "langkah 4b" (permintaan user 2026-12-13): re-ASR audio narasi final
+        # utk realign caption+broll timing, lihat narration_realign.py.
+        # Thread TERPISAH (fire-and-forget, bukan inline) -- scp+/analyze ke
+        # .50 bisa makan beberapa menit (kadang .50 offline total, ON-DEMAND)
+        # TAK BOLEH menahan _busy["job_id"] dari job TTS LAIN yg mau mulai.
+        threading.Thread(target=_run_narration_realign_bg, args=(nid,), daemon=True).start()
     except Exception as e:
         fail("unknown", f"exception tak terduga: {e!r}"[:500])
     finally:
         with _lock:
             _busy["job_id"] = None
+
+
+def _run_narration_realign_bg(nid):
+    """Best-effort, FIRE-AND-FORGET. Kegagalan di sini (termasuk .50 offline)
+    TAK PERNAH mempengaruhi status job TTS itu sendiri -- status langkah ini
+    ditulis narration_realign.py ke file terpisah
+    (tts/job-<id>.narration-realign-status.json), cek log servis kalau mau
+    debug (log() di bawah cuma ringkasan 1 baris)."""
+    try:
+        r = subprocess.run(["python3", NARRATION_REALIGN_SCRIPT, nid],
+                            capture_output=True, text=True, timeout=900)
+        tail = (r.stdout or r.stderr or "").strip().splitlines()
+        log(f"[job-{nid}] narration_realign rc={r.returncode}: {tail[-1][:200] if tail else '(nol output)'}")
+    except Exception as e:
+        log(f"[job-{nid}] narration_realign exception (diabaikan, job TTS sendiri tak terdampak): {e!r}")
 
 
 def _push_to_rn7(nid, status):
