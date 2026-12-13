@@ -70,7 +70,10 @@ RN7_IP = "10.66.66.6"
 GCP_SA_FILE = os.path.expanduser("~/.config/gcp-tts/service-account.json")
 GCP_PROJECT = "gemini-tts-wbd1"  # quota project (header x-goog-user-project), BUKAN jangihbot (pilihan eksplisit user)
 GCP_OAUTH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
-VOICE_NAME = "Enceladus"  # suara Gemini (keputusan user 10/12, ganti dari Achernar)
+ALLOWED_VOICES = ("Enceladus", "Leda", "Zephyr")  # 3 suara Gemini TTS -- Leda+Zephyr ditambah
+# 13/12 (keputusan user, pilihan suara di inputsrt.html), SUDAH diverifikasi nyata (panggilan
+# sungguhan + ffprobe) sebelum dirilis, konsisten pola verifikasi ALLOWED_MODELS di atas
+DEFAULT_VOICE = "Enceladus"  # suara lama (keputusan user 10/12, ganti dari Achernar) -- tetap default
 GCP_LANGUAGE_CODE = "id-ID"
 # HANYA model yg SUDAH diverifikasi nyata (panggilan sungguhan + ffprobe) yg dimasukkan di sini --
 # jangan tambah model lain tanpa tes ulang (voice/model Gemini TTS lain BELUM tentu kompatibel
@@ -340,10 +343,10 @@ def _chunk_hash(model_id, voice_name, style_prompt, text):
     return h.hexdigest()
 
 
-def _tts_call(text, model_id, access_token):
+def _tts_call(text, model_id, voice_name, access_token):
     body = {
         "input": {"text": text, "prompt": STYLE_PROMPT},
-        "voice": {"languageCode": GCP_LANGUAGE_CODE, "name": VOICE_NAME, "modelName": model_id},
+        "voice": {"languageCode": GCP_LANGUAGE_CODE, "name": voice_name, "modelName": model_id},
         "audioConfig": {"audioEncoding": "MP3"},
     }
     data = json.dumps(body).encode("utf-8")
@@ -375,7 +378,7 @@ def _tts_call(text, model_id, access_token):
     return None, last_err
 
 
-def _run_generate(nid, text, model_id):
+def _run_generate(nid, text, model_id, voice_name):
     jid = f"job-{nid}"
     status = _read_json(_status_path(nid)) or {}
 
@@ -409,12 +412,12 @@ def _run_generate(nid, text, model_id):
         chunk_paths = []
         from_cache = 0
         for i, chunk_text in enumerate(chunks):
-            h = _chunk_hash(model_id, VOICE_NAME, STYLE_PROMPT, chunk_text)
+            h = _chunk_hash(model_id, voice_name, STYLE_PROMPT, chunk_text)
             cache_path = os.path.join(CACHE_DIR, h + ".mp3")
             if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
                 from_cache += 1
             else:
-                audio, err = _tts_call(chunk_text, model_id, access_token)
+                audio, err = _tts_call(chunk_text, model_id, voice_name, access_token)
                 if audio is None:
                     access_token = None
                     fail("generating_chunks", f"chunk {i + 1}/{len(chunks)} gagal: {err}")
@@ -556,11 +559,13 @@ def _retry(nid):
             return 409, {"ok": False, "error": f"job-{_busy['job_id']} sedang diproses, tunggu."}
         _busy["job_id"] = nid
 
-    model_id = (status.get("text_meta") or {}).get("model_id") or DEFAULT_MODEL
+    text_meta = status.get("text_meta") or {}
+    model_id = text_meta.get("model_id") or DEFAULT_MODEL
+    voice_name = text_meta.get("voice_name") or DEFAULT_VOICE
 
     def _run():
         try:
-            _run_generate(nid, text, model_id)
+            _run_generate(nid, text, model_id, voice_name)
         finally:
             with _lock:
                 _busy["job_id"] = None
@@ -692,6 +697,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": f"model_id tak valid, harus salah satu: {ALLOWED_MODELS}"})
             return
 
+        voice_name = (data.get("voice_name") or DEFAULT_VOICE).strip()
+        if voice_name not in ALLOWED_VOICES:
+            self._send(400, {"ok": False, "error": f"voice_name tak valid, harus salah satu: {ALLOWED_VOICES}"})
+            return
+
         with _lock:
             if _busy["job_id"] is not None:
                 self._send(409, {"ok": False, "error": f"job-{_busy['job_id']} sedang diproses, tunggu."})
@@ -712,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
         char_count = len(text)
         sentences = split_sentences(text)
         chunks = group_chunks(sentences)
-        text_meta = {"char_count": char_count, "model_id": model_id, "chunk_count": len(chunks)}
+        text_meta = {"char_count": char_count, "model_id": model_id, "voice_name": voice_name, "chunk_count": len(chunks)}
         status = {"job_id": f"job-{nid}", "state": "validating", "error_stage": None,
                    "message": "Memulai...", "started_utc": _now(), "text_meta": text_meta,
                    "est_cost_usd": est_cost_usd(char_count, model_id),
@@ -720,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
                    "local_mp3_path": None, "local_size_bytes": None, "rn7_path": None}
         _write_status(nid, status)
 
-        t = threading.Thread(target=_run_generate, args=(nid, text, model_id), daemon=True)
+        t = threading.Thread(target=_run_generate, args=(nid, text, model_id, voice_name), daemon=True)
         t.start()
         self._send(202, {"ok": True, "status_url": f"/api/tts/jobs/{nid}/status"})
 

@@ -63,7 +63,14 @@ Teks subtitle di sini..."></textarea>
 
     <label for="modelSel">Model suara</label>
     <select id="modelSel">
-      <option value="gemini-3.1-flash-tts-preview" selected>Gemini 3.1 Flash TTS -- suara Enceladus (id-ID)</option>
+      <option value="gemini-3.1-flash-tts-preview" selected>Gemini 3.1 Flash TTS (id-ID)</option>
+    </select>
+
+    <label for="voiceSel">Suara</label>
+    <select id="voiceSel">
+      <option value="Enceladus" selected>Enceladus (default)</option>
+      <option value="Leda">Leda</option>
+      <option value="Zephyr">Zephyr</option>
     </select>
 
     <button type="button" id="genBtn">Generate &amp; kirim ke RN7</button>
@@ -90,6 +97,7 @@ Teks subtitle di sini..."></textarea>
   var rawEl = document.getElementById("rawSrt");
   var cleanedEl = document.getElementById("cleanedText");
   var modelEl = document.getElementById("modelSel");
+  var voiceEl = document.getElementById("voiceSel");
   var cleanBtn = document.getElementById("cleanBtn");
   var genBtn = document.getElementById("genBtn");
   var retryBtn = document.getElementById("retryBtn");
@@ -239,7 +247,7 @@ Teks subtitle di sini..."></textarea>
     fetch("/api/tts/jobs/" + encodeURIComponent(jobId) + "/generate", {
       method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ text: text, model_id: modelEl.value })
+      body: JSON.stringify({ text: text, model_id: modelEl.value, voice_name: voiceEl.value })
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
         if (res.status === 202 && res.body.ok) {
