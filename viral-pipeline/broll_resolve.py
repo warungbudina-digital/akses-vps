@@ -175,15 +175,33 @@ def to_frame(sec, fps):
 
 
 def count_reviewed(pe_phases, pi_phases, n):
-    """Berapa fase sudah pakai query MANUAL (override via manual-fetch.html),
-    bukan semantic_to_query() otomatis dari 14 label zero-shot CLIP (lihat
-    SEMANTIC_QUERY_MAP di stock_common.py). query_is_override ditulis sama
-    persis di pexels-plan.json & pixabay-plan.json oleh pexels_fetch.py/
-    pixabay_fetch.py -- cukup cek salah satu True."""
+    """Berapa fase sudah pakai query MANUAL (override via manual-fetch.html
+    ATAU hand-edit langsung spt job-20/21/22), bukan semantic_to_query()
+    otomatis dari 14 label zero-shot CLIP (lihat SEMANTIC_QUERY_MAP di
+    stock_common.py). query_is_override ditulis sama persis di
+    pexels-plan.json & pixabay-plan.json oleh pexels_fetch.py/
+    pixabay_fetch.py -- cukup cek salah satu True. SENGAJA tak hitung fase
+    query_source=="gemini-auto" (lihat count_gemini_auto()) -- override
+    mekanis itu TAK SAMA dgn direview manusia, jangan dicampur supaya
+    count_reviewed() tetap jujur (lihat memory "Kegagalan menyamar jadi
+    sukses")."""
+    def is_human_reviewed(entry):
+        return bool(entry) and entry.get("query_is_override") and entry.get("query_source") != "gemini-auto"
     return sum(
         1 for i in range(n)
-        if (pe_phases.get(i) or {}).get("query_is_override")
-        or (pi_phases.get(i) or {}).get("query_is_override")
+        if is_human_reviewed(pe_phases.get(i)) or is_human_reviewed(pi_phases.get(i))
+    )
+
+
+def count_gemini_auto(pe_phases, pi_phases, n):
+    """Berapa fase pakai query otomatis-TAPI-paham-konten (broll_query_gemini.py,
+    baca babak cerita) -- tier TENGAH antara generik CLIP (job-3) & review
+    manusia asli. Lihat count_reviewed() di atas."""
+    def is_gemini_auto(entry):
+        return bool(entry) and entry.get("query_is_override") and entry.get("query_source") == "gemini-auto"
+    return sum(
+        1 for i in range(n)
+        if is_gemini_auto(pe_phases.get(i)) or is_gemini_auto(pi_phases.get(i))
     )
 
 
@@ -275,18 +293,23 @@ def main():
     # Keputusan user (4/12): job-3 TAK diulang (cuma latar redup, dampak kecil),
     # tapi pengaman ini WAJIB ada supaya job depan tak kejadian diam-diam lagi.
     n_reviewed = count_reviewed(pe_phases, pi_phases, n)
-    if n_reviewed == 0:
-        log(f"⚠️  PERINGATAN: 0/{n} fase pakai query MANUAL -- 100% masih query "
-            f"otomatis generik (semantic_to_query(), 14 label genre CLIP, lihat "
-            f"stock_common.SEMANTIC_QUERY_MAP). Footage b-roll KEMUNGKINAN "
-            f"generik/berulang (job-3 nyata: 62% fase cuma dapat 1 keyword sama). "
-            f"Review dulu via manual-fetch.html (baca .story-script.md, isi "
-            f"keyword per fase) sebelum render kalau mau relevansi lebih baik.")
-    elif n_reviewed < n:
-        log(f"⚠️  {n - n_reviewed}/{n} fase BELUM di-review manual (sisanya "
-            f"masih query otomatis generik) -- {n_reviewed}/{n} sudah override.")
-    else:
+    n_gemini_auto = count_gemini_auto(pe_phases, pi_phases, n)
+    n_generic = n - n_reviewed - n_gemini_auto
+    if n_reviewed == n:
         log(f"✅ semua {n} fase sudah pakai query manual (ter-review).")
+    elif n_generic == 0:
+        log(f"ℹ️  {n_gemini_auto}/{n} fase pakai query Gemini-otomatis (paham konten "
+            f"babak cerita, BUKAN direview manusia -- lihat broll_query_gemini.py), "
+            f"{n_reviewed}/{n} ter-review manual. Cukup baik utk latar b-roll, tapi "
+            f"kalau mau akurasi maksimal tetap bisa direview manual via "
+            f"manual-fetch.html.")
+    else:
+        log(f"⚠️  PERINGATAN: {n_generic}/{n} fase MASIH query generik CLIP "
+            f"(semantic_to_query(), 14 label genre, lihat "
+            f"stock_common.SEMANTIC_QUERY_MAP) -- {n_gemini_auto}/{n} Gemini-otomatis, "
+            f"{n_reviewed}/{n} ter-review manual. Footage generik KEMUNGKINAN "
+            f"berulang (job-3 nyata: 62% fase cuma dapat 1 keyword sama). Review via "
+            f"manual-fetch.html kalau mau relevansi lebih baik.")
 
     broll = []
     kinds_count = {"video": 0, "photo": 0, "still": 0}
@@ -304,12 +327,13 @@ def main():
         broll.append(item)
 
     out_path = a.out or (a.job_base + ".broll.json")
-    json.dump({"broll": broll, "query_review": {"reviewed": n_reviewed, "total": n}},
+    json.dump({"broll": broll,
+               "query_review": {"reviewed": n_reviewed, "gemini_auto": n_gemini_auto, "total": n}},
                open(out_path, "w"), ensure_ascii=False, indent=2)
     log(f"SELESAI: {len(broll)}/{n} fase dapat broll "
         f"(video={kinds_count['video']} photo={kinds_count['photo']} still={kinds_count['still']}) -> {out_path}")
-    if n_reviewed == 0:
-        log(f"⚠️  INGAT: query masih 100% otomatis-generik (0/{n} di-review) -- lihat peringatan di atas.")
+    if n_generic > 0:
+        log(f"⚠️  INGAT: {n_generic}/{n} query masih generik (nol review/Gemini) -- lihat peringatan di atas.")
     return 0
 
 

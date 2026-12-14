@@ -79,6 +79,7 @@ REPRO_DIR   = os.path.expanduser("~/viral-pipeline/reproductions")  # <dir>/job-
 PEXELS_FETCH     = os.path.expanduser("~/viral-pipeline/pexels_fetch.py")
 PIXABAY_FETCH    = os.path.expanduser("~/viral-pipeline/pixabay_fetch.py")
 PUSH_RAW_FOOTAGE = os.path.expanduser("~/viral-pipeline/push_raw_footage.py")
+BROLL_AUTOFILL   = os.path.expanduser("~/viral-pipeline/broll_autofill.py")
 FOOTAGE_TIMEOUT  = int(os.getenv("FOOTAGE_TIMEOUT", "600"))  # detik/skrip; jaringan-bound (unduh+upload)
 # (2026-08-28) celah #3 audit otomatisasi: job yg gagal permanen ('dead' stlh
 # max_attempts habis) dulu diam total di DB, tak ada yg tahu kecuali cek
@@ -519,6 +520,23 @@ def fetch_and_push_footage(job, outdir):
         return
 
     log("  (footage: dry-run plan only, fetch+push kini manual -- lihat manual-fetch.html)")
+
+    # (2026-12-14, permintaan user) resolve b-roll utk Remotion (job-data/
+    # <job>.broll.json, BEDA dari fetch+push raw Seal/ di atas yg TETAP
+    # manual) kini OTOMATIS di sini -- broll_autofill.py generate query
+    # content-aware via Gemini (baca .story-script.md, bukan 14 label CLIP
+    # generik, lihat broll_query_gemini.py) lalu broll_resolve.py. Dipanggil
+    # SEBELUM narasi TTS ada (frame-space masih asli) -- step 4b
+    # (narration_realign.py) YANG SUDAH ADA otomatis rescale broll.json ini
+    # nanti bareng phases[] saat narasi jadi, nol kerja tambahan di sini.
+    # Best-effort PENUH spt langkah di atas: kegagalan apa pun TAK PERNAH
+    # menggagalkan job, job cuma kehilangan bonus broll.json kali ini.
+    r = sh_safe(["python3", BROLL_AUTOFILL, base], timeout=FOOTAGE_TIMEOUT)
+    if r.returncode == 0 and os.path.isfile(f"{base}.broll.json"):
+        log(f"  broll-autofill: {_last_line(r)[:200]}")
+    else:
+        log(f"  (broll-autofill gagal/skip, rc={r.returncode}):",
+            (_last_line(r) or r.stdout or "")[-200:])
 
 def disk_avail_mb(path="/"):
     try:
