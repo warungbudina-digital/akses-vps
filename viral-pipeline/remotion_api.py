@@ -1095,6 +1095,27 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._send(400, {"ok": False, "error": err}); return
 
+        # Cek durasi thd narasi SEBELUM render dispatch (bukan cuma nanti pas Mux
+        # Narasi) -- kalau narasi SUDAH digenerate (job pasca-TTS/4b), tapi
+        # scenespec/props yg disubmit sekarang masih tempo LAMA (mis. dari
+        # handoff ZIP STALE yg dibangun SEBELUM narration_realign selesai),
+        # render 20-40mnt GHA + SFX akan SIA-SIA krn bakal gagal mux nanti --
+        # lihat insiden job-25 14/12 di project_remotion_studio_render_pipeline.md.
+        # Kalau narasi BELUM ada (render pertama-kali, tempo kasar sblm TTS),
+        # cek ini otomatis skip -- itu alur NORMAL, bukan error.
+        narration_path = _narration_path(nid)
+        if os.path.isfile(narration_path):
+            fps_submit = props_obj.get("fps") or 30
+            expected_video_sec = (props_obj.get("total_frames") or 0) / fps_submit
+            adur = _narration_duration_sec(narration_path)
+            if adur is not None and expected_video_sec and abs(expected_video_sec - adur) > 0.5:
+                hint = _narration_mismatch_hint(nid)
+                self._send(409, {"ok": False, "error": (
+                    f"narasi SUDAH ada ({adur:.1f}dtk) tapi scenespec/props ini bakal "
+                    f"render video {expected_video_sec:.1f}dtk (selisih "
+                    f"{abs(expected_video_sec - adur):.1f}dtk >0.5dtk) -- render akan SIA-SIA, "
+                    f"bakal gagal lagi di Mux Narasi nanti. {hint}")}); return
+
         compact = json.dumps(props_obj, separators=(",", ":"), ensure_ascii=False)
         encoded_b64 = base64.b64encode(gzip.compress(compact.encode("utf-8"))).decode("ascii")
         scenespec_b64 = None
