@@ -423,20 +423,80 @@ def _apply_sfx(nid, status):
         log(f"[{jid}] sfx: exception tak terduga (dilewati, video senyap tetap dipush): {e!r}"[:500])
 
 
+def _narration_duration_sec(path):
+    """ffprobe durasi audio file narasi. None kalau gagal/tak ada stream audio."""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                             "-show_entries", "stream=duration", "-of",
+                             "default=noprint_wrappers=1:nokey=1", path],
+                            capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except (ValueError, TypeError, subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _narration_mismatch_hint(nid):
+    """Baca tts/job-<id>.narration-realign-status.json (kalau ada) utk kasih
+    petunjuk konkret di pesan error -- bukan cuma angka selisih durasi. File
+    ini opsional (job era ElevenLabs lama tak punya), jadi absennya BUKAN error,
+    cuma fallback ke pesan generik."""
+    realign_path = os.path.join(REPRO_DIR, f"job-{nid}", "tts",
+                                 f"job-{nid}.narration-realign-status.json")
+    realign = _read_json(realign_path)
+    if not realign:
+        return ("narasi tak pernah di-realign ke timing video (job lama?) -- jalankan "
+                 f"'python3 narration_realign.py job-{nid}' manual, lalu render ulang "
+                 "scenespec baru sebelum mux.")
+    state = realign.get("state")
+    if state == "paused_c50_offline":
+        return ("step narration_realign (4b) terhenti krn Cloud Shell .50 offline saat "
+                "narasi ini dibuat -- aktifkan .50, jalankan ulang "
+                f"'python3 narration_realign.py job-{nid}', lalu minta scenespec baru "
+                "dirender ULANG (total_frames akan berubah) sebelum klik Mux Narasi lagi.")
+    if state == "done":
+        return ("narration_realign sudah PERNAH sukses tapi video yg di-mux sekarang "
+                "tampaknya dirender dari scenespec SEBELUM/SESUDAH realign itu (timing "
+                "tak nyambung) -- cek scenespec saat ini dibangun dari total_frames yg "
+                "mana, render ulang kalau perlu.")
+    return f"status narration_realign terakhir: {state!r} -- cek {realign_path}."
+
+
 def _narration_precheck(nid, status):
     """Validasi SINKRON (nol side-effect) dipanggil endpoint SEBELUM thread
     background dimulai -- supaya respons 4xx langsung & status.json TAK
     disentuh kalau precondition gagal (dulu: mp3 hilang bikin status "done"
     yg sehat ketimpa "error" krn validasi baru ketahuan DI DALAM thread).
     Dipanggil lagi di awal _apply_narration() sbg defense-in-depth. Return
-    pesan error (str) atau None kalau lolos."""
+    pesan error (str) atau None kalau lolos.
+
+    Cek durasi narasi vs durasi video YG DIHARAPKAN (dari props_meta.total_frames,
+    bukan pull video 100+MB dari RN7 dulu) ditambahkan di sini -- sebelumnya gate
+    ini cuma dicek SETELAH pull+ffmpeg mux penuh (mahal, baru ketahuan gagal di
+    ujung). Gate ini JUGA simetris (lebih panjang ATAU lebih pendek sama-sama
+    ditolak) -- gate lama di _apply_narration cuma ffprobe OUTPUT hasil amix
+    duration=longest, yg otomatis adur==vdur kalau narasi LEBIH PENDEK dari
+    video (longest branch pilih video), jadi narasi kurang panjang pernah lolos
+    diam-diam. Gate lama DIPERTAHANKAN sbg defense-in-depth kedua (reencode bisa
+    geser durasi dikit), bukan diganti."""
     if status.get("narration_muxed"):
         return ("narasi SUDAH termux di video ini sebelumnya -- klik lagi akan "
                  "menumpuk narasi kedua (gema). Render ulang dulu kalau mau ganti narasi.")
-    if not os.path.isfile(_narration_path(nid)):
-        return f"file narasi tak ada: {_narration_path(nid)}"
+    narration_path = _narration_path(nid)
+    if not os.path.isfile(narration_path):
+        return f"file narasi tak ada: {narration_path}"
     if not os.path.isfile(_mp4_path(nid)) and not status.get("rn7_path"):
         return "video lokal tak ada & rn7_path kosong -- job ini belum pernah selesai"
+    props_meta = status.get("props_meta") or {}
+    total_frames = props_meta.get("total_frames")
+    fps = props_meta.get("fps") or 30
+    if total_frames:
+        expected_video_sec = total_frames / fps
+        adur = _narration_duration_sec(narration_path)
+        if adur is not None and abs(expected_video_sec - adur) > 0.5:
+            hint = _narration_mismatch_hint(nid)
+            return (f"durasi narasi ({adur:.1f}dtk) tak cocok durasi video "
+                     f"({expected_video_sec:.1f}dtk, selisih "
+                     f"{abs(expected_video_sec - adur):.1f}dtk >0.5dtk) -- {hint}")
     return None
 
 
