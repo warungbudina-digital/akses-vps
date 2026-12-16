@@ -550,9 +550,10 @@ def _apply_narration(nid, status):
             if os.path.isfile(tmp_pull):
                 os.remove(tmp_pull)
             return False, f"gagal tarik video dari RN7 (rc={rc}): {msg}"
-        if expected_size and os.path.getsize(tmp_pull) != expected_size:
+        pulled_size = os.path.getsize(tmp_pull)
+        if expected_size and pulled_size != expected_size:
             os.remove(tmp_pull)
-            return False, (f"ukuran video tertarik {os.path.getsize(tmp_pull)} byte != "
+            return False, (f"ukuran video tertarik {pulled_size} byte != "
                             f"{expected_size} byte tercatat -- pull gagal/korup, coba lagi")
         os.replace(tmp_pull, video_path)
         log(f"[{jid}] narasi: video ditarik ulang dari RN7 ({os.path.getsize(video_path)} bytes)")
