@@ -130,6 +130,28 @@ def upload_video(video_path, title, description, tags=None, privacy_status="priv
     return {"ok": True, "video_id": result["id"], "result": result}
 
 
+def set_thumbnail(video_id, image_path):
+    """(2026-12-17) Upload thumbnail custom videoId (thumbnails.set) -- dipanggil
+    premiere_pipeline.py SETELAH upload_video() sukses, pakai video_id yg baru
+    didapat. Butuh channel berstatus 'verified phone' (YouTube Studio) atau
+    thumbnail custom DITOLAK -- kalau gagal, cek dulu status verifikasi channel
+    sebelum curiga bug kode ini. content_type ditebak dari ekstensi file
+    (jpeg/png), bukan file lain -- YouTube cuma terima JPEG/PNG/GIF/BMP."""
+    ext = os.path.splitext(image_path)[1].lower()
+    content_type = {".png": "image/png", ".gif": "image/gif", ".bmp": "image/bmp"}.get(ext, "image/jpeg")
+    access_token = _fresh_access_token()
+    with open(image_path, "rb") as f:
+        img_bytes = f.read()
+    ok, res = _api(
+        "POST",
+        f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={video_id}",
+        access_token, body=img_bytes, content_type=content_type,
+    )
+    if not ok:
+        return {"ok": False, "error": res}
+    return {"ok": True, "result": res}
+
+
 def set_privacy(video_id, privacy_status):
     """Langkah 'approve' -- PATCH privacyStatus video yg SUDAH di-upload sbg
     'private' (lihat upload_video). Tak sentuh field lain (title/description

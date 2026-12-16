@@ -394,14 +394,18 @@ def _approve_ig_fb_reel(target, media_url, size, caption, go):
     return {"ok": True, "summary": f"IG Reel webhook: HTTP {code1}\nFB Reel webhook: HTTP {code2}"}
 
 
-def _approve_youtube(local_path, title, description, go):
+def _approve_youtube(local_path, title, description, go, thumbnail=None):
     if not title:
         print("  target youtube: GAGAL -- WAJIB '--title' (judul publik, bukan nama file mentah).")
         return {"ok": False}
     if not local_path or not os.path.isfile(local_path):
         print(f"  target youtube: GAGAL -- file lokal tak ada: {local_path}")
         return {"ok": False}
-    print(f"  target youtube: title={title!r} privacy={'public (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
+    if thumbnail and not os.path.isfile(thumbnail):
+        print(f"  target youtube: GAGAL -- file thumbnail tak ada: {thumbnail}")
+        return {"ok": False}
+    print(f"  target youtube: title={title!r} thumbnail={thumbnail or '(tanpa custom thumbnail)'} "
+          f"privacy={'public (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
     if not go:
         return {"ok": True, "dry_run": True}
 
@@ -441,7 +445,18 @@ def _approve_youtube(local_path, title, description, go):
     except Exception as e:
         print(f"  WARN: verifikasi videos.list error: {e}")
 
-    return {"ok": True, "summary": f"YouTube: https://youtu.be/{video_id}", "video_id": video_id}
+    thumb_summary = ""
+    if thumbnail:
+        rt = yt.set_thumbnail(video_id, thumbnail)
+        if rt.get("ok"):
+            print(f"  thumbnail custom ter-upload: {thumbnail}")
+            thumb_summary = " (thumbnail custom OK)"
+        else:
+            print(f"  WARN: upload thumbnail gagal ({rt.get('error')}) -- video tetap PUBLIC, "
+                  "thumbnail fallback ke auto-generated YouTube. Set manual di Studio kalau perlu.")
+            thumb_summary = " (!! thumbnail custom GAGAL, cek manual)"
+
+    return {"ok": True, "summary": f"YouTube: https://youtu.be/{video_id}{thumb_summary}", "video_id": video_id}
 
 
 def cmd_approve(args):
@@ -472,7 +487,7 @@ def cmd_approve(args):
         if target["type"] == "ig_fb_reel":
             results.append(_approve_ig_fb_reel(target, media_url, size, caption, args.go))
         elif target["type"] == "youtube":
-            results.append(_approve_youtube(local_path, args.title, caption, args.go))
+            results.append(_approve_youtube(local_path, args.title, caption, args.go, thumbnail=args.thumbnail))
         else:
             print(f"  target tak dikenal: {target['type']}")
             results.append({"ok": False})
@@ -510,6 +525,7 @@ def main():
     p_appr.add_argument("name", help="kunci state komposit '<account>/<filename>' (lihat 'list')")
     p_appr.add_argument("caption", help="caption IG/FB dan/atau description YouTube")
     p_appr.add_argument("--title", default=None, help="WAJIB utk akun bertarget youtube (judul publik video)")
+    p_appr.add_argument("--thumbnail", default=None, help="opsional, path lokal gambar thumbnail custom (target youtube saja)")
     p_appr.add_argument("--go", action="store_true")
     args = ap.parse_args()
     fn = {"scan": cmd_scan, "list": cmd_list, "skip": cmd_skip,
