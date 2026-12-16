@@ -470,7 +470,7 @@ def _run_generate(nid, text, model_id, voice_name):
         # Thread TERPISAH (fire-and-forget, bukan inline) -- scp+/analyze ke
         # .50 bisa makan beberapa menit (kadang .50 offline total, ON-DEMAND)
         # TAK BOLEH menahan _busy["job_id"] dari job TTS LAIN yg mau mulai.
-        threading.Thread(target=_run_narration_realign_bg, args=(nid,), daemon=True).start()
+        threading.Thread(target=_run_narration_realign_bg, args=(nid, duration), daemon=True).start()
     except Exception as e:
         fail("unknown", f"exception tak terduga: {e!r}"[:500])
     finally:
@@ -478,15 +478,23 @@ def _run_generate(nid, text, model_id, voice_name):
             _busy["job_id"] = None
 
 
-def _run_narration_realign_bg(nid):
+def _run_narration_realign_bg(nid, duration=0.0):
     """Best-effort, FIRE-AND-FORGET. Kegagalan di sini (termasuk .50 offline)
     TAK PERNAH mempengaruhi status job TTS itu sendiri -- status langkah ini
     ditulis narration_realign.py ke file terpisah
     (tts/job-<id>.narration-realign-status.json), cek log servis kalau mau
-    debug (log() di bawah cuma ringkasan 1 baris)."""
+    debug (log() di bawah cuma ringkasan 1 baris).
+
+    Timeout subprocess diskalakan thd durasi narasi (16/12, job-30: 900s tetap
+    membunuh proses TEPAT saat ASR .50 asli (small model, CPU) utk narasi
+    30,8mnt baru lewat ~15mnt -- status narration_realign.py sendiri lalu
+    macet permanen di 'asr_on_narration' krn proses dibunuh sblm sempat tulis
+    status akhir). Angka generus krn ini cuma pagar pengaman -- skrip dalam
+    sudah punya timeout per-tahap sendiri yg lebih presisi."""
+    bg_timeout = max(1200, int(duration * 4) + 600)
     try:
         r = subprocess.run(["python3", NARRATION_REALIGN_SCRIPT, nid],
-                            capture_output=True, text=True, timeout=900)
+                            capture_output=True, text=True, timeout=bg_timeout)
         tail = (r.stdout or r.stderr or "").strip().splitlines()
         log(f"[job-{nid}] narration_realign rc={r.returncode}: {tail[-1][:200] if tail else '(nol output)'}")
     except Exception as e:

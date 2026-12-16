@@ -33,6 +33,7 @@ DB-VPS reachable; cookies+yt-dlp+deno di DB-VPS ~/viral-pipeline/.
 Env: MAX_JOBS=N (0=kuras semua, default 0).
 """
 import subprocess, json, sys, os, shlex, re
+import urllib.request, urllib.error
 
 DBVPS       = "db-vps"                    # host alias ssh (akses-vps -> DB-VPS)
 C50_SOCK    = "/tmp/c50.sock"
@@ -104,6 +105,13 @@ GFOOTAGE_ROOT = "gfootage:audio-template/"
 GFOOTAGE_TEMPLATE_ROOT = "gfootage:raw-template/"
 RAW_WORKDIR = os.path.expanduser("~/viral-pipeline/raw-work")
 RAW_MIN_DISK_MB = 500  # lindungi disk hub (pernah 93% penuh, lihat social-trend-cron.sh)
+# (2026-12-15, permintaan user) picu generate suara OTOMATIS begitu .srt
+# landed di raw-template -- nol revisi manual lagi di inputsrt.html. Reuse
+# servis viral-tts-api.service yg SUDAH jalan (BIND/PORT/TOKEN_FILE SAMA
+# PERSIS tts_api.py, jangan duplikasi logic cleaning/chunking/cache/push
+# RN7/4b-realign -- cuma panggil HTTP spt inputsrt.html tanpa jeda revisi).
+TTS_API_BASE = "http://172.19.0.1:8101"
+DASHBOARD_TOKEN_FILE = os.path.expanduser("~/.config/viral-dashboard/credentials.env")
 
 def sh(args, inp=None, timeout=None):
     return subprocess.run(args, input=inp, capture_output=True, text=True, timeout=timeout)
@@ -475,6 +483,82 @@ def push_reproduction_template(job, outdir):
         log("  (raw-template: exception, dilewati):", repr(e)[:200])
 
 
+def _load_dashboard_token():
+    try:
+        with open(DASHBOARD_TOKEN_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("DASHBOARD_TOKEN="):
+                    return line.split("=", 1)[1]
+    except Exception:
+        pass
+    return None
+
+def trigger_auto_tts(job, outdir):
+    """(2026-12-15, permintaan user) Picu generate suara OTOMATIS begitu
+    job-<id>.srt (hasil rewrite Gemini, lihat build_reproduction()) tersedia
+    di outdir -- lewati langkah revisi manual inputsrt.html SAMA SEKALI,
+    supaya user tinggal upload handoff.zip + BRIEFING.md ke 'Claude lain'.
+    Memanggil HTTP /api/tts/preview (bersihkan teks, nol biaya) lalu
+    langsung /api/tts/jobs/<id>/generate dgn cleaned_text -- SAMA PERSIS
+    alur inputsrt.html, cuma TANPA jeda user merevisi kotak kedua. Servis
+    tts_api.py sendiri yg SUDAH nge-chain push RN7 + narration_realign.py
+    (4b, rebuild caption/broll/handoff.zip pakai durasi audio asli lalu
+    re-push ke raw-template/) begitu generate sukses -- lihat _run_generate()
+    di tts_api.py, TAK diduplikasi di sini.
+
+    Best-effort PENUH sama pola best-effort lain di file ini: gagal/sibuk
+    (409, tts_api lagi proses job lain) di sini TAK PERNAH menggagalkan job
+    analisa -- user masih bisa generate manual via inputsrt.html kalau
+    auto-trigger ini dilewati."""
+    jid = job["id"]
+    srt_path = os.path.join(outdir, f"job-{jid}.srt")
+    if not os.path.isfile(srt_path):
+        log(f"  (auto-tts: {srt_path} tak ada, dilewati)")
+        return
+    token = _load_dashboard_token()
+    if not token:
+        log(f"  (auto-tts: DASHBOARD_TOKEN tak ketemu di {DASHBOARD_TOKEN_FILE}, dilewati)")
+        return
+    try:
+        raw_text = open(srt_path, encoding="utf-8").read()
+    except Exception as e:
+        log(f"  (auto-tts: gagal baca {srt_path}, dilewati):", repr(e)[:150])
+        return
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    def _post(path, payload):
+        req = urllib.request.Request(f"{TTS_API_BASE}{path}", data=json.dumps(payload).encode(),
+                                      headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())
+
+    try:
+        prev = _post("/api/tts/preview", {"raw_text": raw_text})
+    except Exception as e:
+        log(f"  (auto-tts: preview gagal, dilewati):", repr(e)[:200])
+        return
+    cleaned = prev.get("cleaned_text")
+    if not prev.get("ok") or not cleaned:
+        log(f"  (auto-tts: preview tak OK/teks kosong, dilewati):", str(prev)[:200])
+        return
+    for w in prev.get("warnings", []):
+        log(f"  auto-tts warning: {w}")
+
+    try:
+        gen = _post(f"/api/tts/jobs/{jid}/generate", {"text": cleaned})
+        log(f"  auto-tts: generate dipicu ({len(cleaned)} char, est ${prev.get('est_cost_usd')}):",
+            str(gen)[:150])
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:200]
+        if e.code == 409:
+            log(f"  (auto-tts: tts_api sibuk job lain, dilewati -- bisa generate manual via inputsrt.html):", body)
+        else:
+            log(f"  (auto-tts: generate gagal HTTP {e.code}, dilewati):", body)
+    except Exception as e:
+        log(f"  (auto-tts: generate gagal, dilewati):", repr(e)[:200])
+
+
 def _last_line(r):
     lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
     return lines[-1] if lines else ""
@@ -686,6 +770,7 @@ def main():
                 build_remotion_props(job, outdir)                # best-effort, SEBELUM push di bawah
                 build_remotion_handoff(job, outdir)              # best-effort, SEBELUM push di bawah
                 push_reproduction_template(job, outdir)          # best-effort, tak pernah gagalkan job
+                trigger_auto_tts(job, outdir)                    # best-effort, picu generate suara otomatis (15/12, permintaan user)
             split_and_push_raw(job, relpath, title)              # best-effort, tak pernah gagalkan job
             cleanup(job["id"])
             ok += 1

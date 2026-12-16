@@ -151,16 +151,33 @@ def push_and_analyze(nid, local_mp4):
     import shlex
     remote_name = f"job-{nid}-narration-for-asr.mp4"
     remote_path = f"{C50_INPUT_REL}/{remote_name}"
+    # link WG -> Cloud Shell .50 teramati cuma ~190KB/s efektif (16/12, job-30);
+    # 120s tetap sering timeout tepat setelah transfer selesai (hang penutupan SFTP)
+    push_timeout = max(180, int(os.path.getsize(local_mp4) / (150 * 1024)) + 60)
     r = subprocess.run(["scp"] + SSH_OPTS + [local_mp4, f"{C50_HOST}:{remote_path}"],
-                        capture_output=True, text=True, timeout=120)
+                        capture_output=True, text=True, timeout=push_timeout)
     if r.returncode != 0:
         return None, f"scp ke .50 gagal: {(r.stderr or '').strip()[-300:]}"
     body = json.dumps({"video_path": f"/data/input/{remote_name}", "run_asr": True,
                         "run_semantic": False, "language": "id"})
-    cmd = (f"curl -sS -m 300 -X POST {ANALYZER}/analyze -H 'Content-Type: application/json' "
+    # ASR_MODEL=small di .50 (Cloud Shell, 4 vCPU berbagi) bisa jauh lebih lambat
+    # drpd realtime utk narasi panjang (job-30: 30,8mnt) -- timeout 300s tetap/300s
+    # curl cuma cukup utk klip pendek (job-20/21/22/23, semua <10mnt). Skalakan thd
+    # durasi audio (ffprobe) alih-alih angka tetap.
+    dur_probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", local_mp4],
+        capture_output=True, text=True, timeout=20)
+    try:
+        audio_dur = float((dur_probe.stdout or "0").strip())
+    except ValueError:
+        audio_dur = 0.0
+    analyze_timeout = max(330, int(audio_dur * 3) + 120)
+    cmd = (f"curl -sS -m {analyze_timeout - 20} -X POST {ANALYZER}/analyze -H 'Content-Type: application/json' "
            f"-d {shlex.quote(body)}")
     try:
-        r = subprocess.run(["ssh"] + SSH_OPTS + [C50_HOST, cmd], capture_output=True, text=True, timeout=330)
+        r = subprocess.run(["ssh"] + SSH_OPTS + [C50_HOST, cmd], capture_output=True, text=True,
+                            timeout=analyze_timeout)
     finally:
         subprocess.run(["ssh"] + SSH_OPTS + [C50_HOST, f"rm -f {remote_path}"],
                         capture_output=True, text=True, timeout=20)  # best-effort cleanup, nol dampak kalau gagal
