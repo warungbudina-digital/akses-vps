@@ -1,14 +1,37 @@
 #!/usr/bin/env python3
 """
-premiere_pipeline.py — tutup 2 celah manual pipeline publish Go Go Bud
-(lihat memory project_medsos_agent.md, entri 2026-10-14 "PETA LENGKAP"):
-  1. Gdrive VN-exports/ -> ig-media/ (copy file, dulu scp/cp manual)
-  2. ig-media/ -> update field workflow n8n -> fire webhook (dulu PUT
-     manual tiap video baru)
+premiere_pipeline.py — tutup celah manual pipeline publish multi-akun lewat
+Gdrive VN-exports/ (lihat memory project_medsos_agent.md utk sejarah Go Go
+Bud, project_clipper_gogobud_branding.md utk Clipper gogobud):
+  1. Gdrive VN-exports/<account>/ -> stage lokal (copy file, dulu scp/cp manual)
+  2. stage -> publish ke target akun itu (n8n IG/FB Reel dan/atau YouTube
+     Data API) -> fire webhook / upload API (dulu PUT manual tiap video baru)
 
-ALUR: scan (cron, aman/tanpa publish) -> stage ke ig-media/ + notifikasi
-Telegram -> approve MANUAL (user/Claude kasih caption + --go) -> publish
-nyata ke IG Reel + FB Reel.
+ALUR: scan (cron, aman/tanpa publish) -> stage + notifikasi Telegram ->
+approve MANUAL (user/Claude kasih caption [+ --title utk target youtube] +
+--go) -> publish nyata ke tiap target akun itu.
+
+✅ 2026-12-17: DIUBAH jadi multi-akun (dulu hardcode 1 akun "Go Go Bud").
+Tiap akun kini folder Gdrive TERPISAH (`VN-exports/<account>/`, bukan lagi
+flat) + daftar 'targets' sendiri (lihat dict ACCOUNTS di bawah) -- nambah
+akun baru ke depan = tambah 1 entri ACCOUNTS, TANPA ubah logic inti.
+  - `go-go-bud`: target `ig_fb_reel` (PERSIS perilaku lama, workflow n8n
+    `h4YUhSXfOMNrO6qc`/`dzpcInyH7wgRAuOO` dikonfirmasi pakai kredensial akun
+    ini -- pageId 896095410254698 / igUserId 17841479957876463, BUKAN punya
+    Clipper gogobud).
+  - `clipper-gogobud`: target `youtube` (BARU, reuse PENUH
+    `youtube_api_editor.py` -- kredensial `~/.config/clawapp810-youtube/`,
+    channel "claw app2"). IG/FB Reel utk akun ini BELUM ada (perlu workflow
+    n8n baru dgn page/IG token Clipper gogobud sendiri -- FB Page
+    61595521889739 / IG @clippergogobud -- TODO terpisah, lihat
+    project_clipper_gogobud_branding.md soal login clawapp2 kena captcha
+    Arkose di browser-automation).
+
+Nama entri state kini KOMPOSIT `<account>/<filename>` (dulu cuma filename)
+supaya video bernama sama di 2 akun tak bentrok. Entri lama sebelum migrasi
+ini (mis. 'vn-export-test.mp4', tanpa prefix akun) TETAP dibiarkan apa
+adanya di state -- kode BACA SAJA (list/approve) toleran kalau field
+'account'/'local_path' tak ada, tapi TAK PERNAH diproses ulang otomatis.
 
 KELUAR LINGKUP SENGAJA -- IG Carousel: workflow itu butuh SET aset
 terkurasi (1 video + beberapa slide gambar + caption per-post), bukan 1
@@ -21,17 +44,28 @@ Caption TETAP wajib disuplai manusia saat 'approve' -- keputusan semula
 'draft-caption' cuma bikinkan DRAF awal via Gemini (gratis, dari
 .story-script.md job terkait) supaya tak mulai dari kosong -- draf itu
 TAK PERNAH otomatis masuk ke 'approve', user wajib baca/edit/tempel
-manual. 'approve' sendiri nol perubahan perilaku.
+manual. 'approve' sendiri nol perubahan perilaku tambahan selain multi-akun.
 
-Subcommand:
-  scan                        - cron entrypoint: deteksi+stage+notify
-  list                        - tampilkan status semua entri state
-  draft-caption <name> --story <job.story-script.md>
-                               - draf caption via Gemini (BANTUAN SAJA,
-                                 wajib direview sblm dipakai di approve)
-  approve <name> <caption>    - update 2 workflow n8n + fire webhook
-                                 (DRY-RUN default, --go utk eksekusi nyata)
-  skip <name>                 - tandai dilewati (tak dinotif ulang)
+Target 'youtube' -- ATURAN KHUSUS (beda dari target ig_fb_reel):
+  - TAK PERNAH upload saat 'scan' -- upload cuma terjadi di 'approve --go'.
+  - '--title' WAJIB utk akun bertarget youtube (TAK ADA default dari nama
+    file -- nama file job mentah spt "job-15_repro-...-outro.mp4" bukan
+    judul layak publik).
+  - privacyStatus dikirim LANGSUNG 'public' saat --go (bukan staged-private
+    dulu spt social_publish_youtube.py) -- krn 'approve --go' DI SINI sudah
+    jadi gerbang manusia (caption+title eksplisit+flag --go), konsisten dgn
+    perilaku ig_fb_reel yg sudah lebih dulu ada (approve --go = publish
+    nyata, bukan staging tambahan). Kalau butuh staged-private dulu sebelum
+    publik, pakai social_publish_youtube.py (jalur RN7-langsung, beda sumber
+    video) -- JANGAN disatukan.
+  - Sesudah upload, HASIL DI-VERIFIKASI ULANG via videos.list (baca balik
+    privacyStatus+title) -- JANGAN percaya HTTP 200 mentah begitu saja
+    (channels.update YouTube API pernah kedapatan diam2 mengabaikan field
+    tertentu meski balas 200, lihat youtube_api_editor.py).
+  - File video target-youtube di-stage ke folder PRIVAT
+    (`viral-pipeline/premiere-stage/<account>/`), BUKAN ig-media/ yg
+    diserve publik lewat media.obc-crypto.com -- video YouTube yg belum
+    di-approve tak boleh bisa diakses lewat URL publik mana pun.
 
 Reuse FAKTA TERVERIFIKASI (jangan tebak ulang):
   - Field 'Konfigurasi'.videoUrl (IG Reel) & .caption/.fileSize/.videoState
@@ -51,15 +85,32 @@ import gemini_common
 HOME = os.path.expanduser("~")
 STATE_DIR = f"{HOME}/.config/premiere-pipeline"
 STATE_FILE = f"{STATE_DIR}/state.json"
-REMOTE = "gfootage:VN-exports/"
-IGMEDIA_DIR = f"{HOME}/akses-vps/nginx/dashboards/ig-media"
+GDRIVE_REMOTE_BASE = "gfootage:VN-exports"  # + "/<account>/"
+IGMEDIA_DIR = f"{HOME}/akses-vps/nginx/dashboards/ig-media"          # PUBLIK (media.obc-crypto.com)
+PRIVATE_STAGE_DIR = f"{HOME}/akses-vps/viral-pipeline/premiere-stage"  # PRIVAT (youtube, dsb)
 MEDIA_BASE = "https://media.obc-crypto.com"
 TELEGRAM_SH = f"{HOME}/akses-vps/backup/send-telegram.sh"
 
-N8N_BASE = "http://10.122.31.254:5678"
+N8N_BASE = "http://10.122.31.251:5678"  # DB-VPS (migrasi dari CHROME-VPS 2026-12-15, VM lama sudah dihapus)
 N8N_APIKEY_FILE = f"{HOME}/.config/n8n-gogobuda/api-key.json"
-IG_REEL_WF, IG_REEL_HOOK = "h4YUhSXfOMNrO6qc", "ig-reel-run"
-FB_REEL_WF, FB_REEL_HOOK = "dzpcInyH7wgRAuOO", "fb-reel-run"
+
+# --- Konfigurasi per-akun -- nambah akun baru = tambah 1 entri sini. -------
+ACCOUNTS = {
+    "go-go-bud": {
+        "label": "Go Go Bud",
+        "targets": [
+            {"type": "ig_fb_reel",
+             "ig_reel_wf": "h4YUhSXfOMNrO6qc", "ig_reel_hook": "ig-reel-run",
+             "fb_reel_wf": "dzpcInyH7wgRAuOO", "fb_reel_hook": "fb-reel-run"},
+        ],
+    },
+    "clipper-gogobud": {
+        "label": "Clipper gogobud",
+        "targets": [
+            {"type": "youtube"},
+        ],
+    },
+}
 
 
 def log(msg):
@@ -81,6 +132,14 @@ def save_state(d):
     os.replace(tmp, STATE_FILE)
 
 
+def account_targets(account):
+    return ACCOUNTS[account]["targets"]
+
+
+def account_needs_public_url(account):
+    return any(t["type"] == "ig_fb_reel" for t in account_targets(account))
+
+
 def rclone_lsjson(remote):
     # (2026-10-16 fix) gfootage: pakai shared/retiring Google Drive client_id
     # rclone -> sering kena RATE_LIMIT_EXCEEDED dari Google, dan pacer rclone
@@ -98,12 +157,12 @@ def rclone_lsjson(remote):
         log("rclone lsjson TIMEOUT 90s (kemungkinan rate-limit Google Drive shared client_id) -- lewati, coba lagi tick berikutnya.")
         return []
     if r.returncode != 0:
-        log(f"rclone lsjson GAGAL: {r.stderr.strip()[:200]}")
+        log(f"rclone lsjson GAGAL ({remote}): {r.stderr.strip()[:200]}")
         return []
     try:
         return json.loads(r.stdout)
     except json.JSONDecodeError:
-        log(f"rclone lsjson output tak valid JSON: {r.stdout[:200]}")
+        log(f"rclone lsjson output tak valid JSON ({remote}): {r.stdout[:200]}")
         return []
 
 
@@ -170,37 +229,70 @@ def set_param(wf_json, node_name, param_key, value):
 # ---------------------------------------------------------------------
 def cmd_scan(args):
     state = load_state()
-    files = [f for f in rclone_lsjson(REMOTE) if not f.get("IsDir") and f["Name"].lower().endswith((".mp4", ".mov"))]
-    new = [f for f in files if f["Name"] not in state]
-    if not new:
+    any_new = False
+    for account in ACCOUNTS:
+        remote = f"{GDRIVE_REMOTE_BASE}/{account}/"
+        files = [f for f in rclone_lsjson(remote)
+                 if not f.get("IsDir") and f["Name"].lower().endswith((".mp4", ".mov"))]
+        new = [f for f in files if f"{account}/{f['Name']}" not in state]
+        for f in new:
+            any_new = True
+            name = f["Name"]
+            key = f"{account}/{name}"
+            log(f"[{account}] video baru: {name} ({f['Size']} bytes)")
+            local_tmp = f"/tmp/premiere-stage-{account}-{name}"
+            r = subprocess.run(["rclone", "copyto", f"{remote}{name}", local_tmp],
+                                capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                log(f"  GAGAL copy dari Gdrive: {r.stderr.strip()[:200]}")
+                continue
+
+            if account_needs_public_url(account):
+                os.makedirs(IGMEDIA_DIR, exist_ok=True)
+                staged_name = f"{account}__{name}"
+                dest = f"{IGMEDIA_DIR}/{staged_name}"
+                os.replace(local_tmp, dest)
+                media_url = f"{MEDIA_BASE}/{staged_name}"
+            else:
+                stage_dir = f"{PRIVATE_STAGE_DIR}/{account}"
+                os.makedirs(stage_dir, exist_ok=True)
+                dest = f"{stage_dir}/{name}"
+                os.replace(local_tmp, dest)
+                media_url = None
+
+            entry = {
+                "status": "staged", "account": account, "local_path": dest,
+                "size": f["Size"], "staged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            if media_url:
+                entry["media_url"] = media_url
+            state[key] = entry
+            save_state(state)
+
+            label = ACCOUNTS[account]["label"]
+            target_types = ", ".join(t["type"] for t in account_targets(account))
+            hint = (f'premiere_pipeline.py approve "{key}" "<caption>" --go'
+                    + (' --title "<judul YouTube>"' if any(t["type"] == "youtube" for t in account_targets(account)) else ""))
+            telegram(
+                f"\U0001F3AC Video baru ter-stage [{label}] ({target_types}):\n"
+                f"{key}\n{media_url or dest}\n\n"
+                "Siapkan caption lalu jalankan (via Claude/terminal):\n"
+                f"{hint}\n\n"
+                "(IG Carousel TIDAK termasuk -- tetap manual, butuh beberapa aset per-post.)"
+            )
+            log(f"  [{account}] staged -> {media_url or dest}, notifikasi Telegram terkirim.")
+
+    # (2026-12-17) jaga-jaga: file yg nyasar di root VN-exports/ lama (sebelum
+    # migrasi ke subfolder per-akun) TAK diproses otomatis -- supaya tak
+    # terlewat diam-diam, cuma di-WARN tiap tick biar kelihatan di log.
+    root_files = [f for f in rclone_lsjson(f"{GDRIVE_REMOTE_BASE}/")
+                  if not f.get("IsDir") and f["Name"].lower().endswith((".mp4", ".mov"))]
+    if root_files:
+        names = ", ".join(f["Name"] for f in root_files)
+        log(f"WARN: {len(root_files)} file di root {GDRIVE_REMOTE_BASE}/ (BUKAN di subfolder akun, TAK diproses): {names}")
+
+    if not any_new:
         log("tak ada video baru.")
-        return 0
-    for f in new:
-        name = f["Name"]
-        log(f"video baru: {name} ({f['Size']} bytes)")
-        local_tmp = f"/tmp/premiere-stage-{name}"
-        r = subprocess.run(["rclone", "copyto", f"{REMOTE}{name}", local_tmp],
-                            capture_output=True, text=True, timeout=300)
-        if r.returncode != 0:
-            log(f"  GAGAL copy dari Gdrive: {r.stderr.strip()[:200]}")
-            continue
-        os.makedirs(IGMEDIA_DIR, exist_ok=True)
-        dest = f"{IGMEDIA_DIR}/{name}"
-        os.replace(local_tmp, dest)
-        media_url = f"{MEDIA_BASE}/{name}"
-        state[name] = {
-            "status": "staged", "media_url": media_url, "size": f["Size"],
-            "staged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        save_state(state)
-        telegram(
-            "\U0001F3AC Video baru ter-stage utk publish Go Go Bud:\n"
-            f"{name}\n{media_url}\n\n"
-            "Siapkan caption lalu jalankan (via Claude/terminal):\n"
-            f'premiere_pipeline.py approve "{name}" "<caption>" --go\n\n'
-            "(IG Carousel TIDAK termasuk -- tetap manual, butuh beberapa aset per-post.)"
-        )
-        log(f"  staged -> {media_url}, notifikasi Telegram terkirim.")
     return 0
 
 
@@ -209,8 +301,9 @@ def cmd_list(args):
     if not state:
         print("(kosong)")
         return 0
-    for name, e in sorted(state.items(), key=lambda kv: kv[1].get("staged_at", "")):
-        print(f"{e.get('status', '?'):10} {name:40} {e.get('media_url', '')}")
+    for key, e in sorted(state.items(), key=lambda kv: kv[1].get("staged_at", "")):
+        loc = e.get("media_url") or e.get("local_path") or "(tanpa akun/path -- entri lama pra-migrasi)"
+        print(f"{e.get('status', '?'):10} {key:40} {loc}")
     return 0
 
 
@@ -275,54 +368,132 @@ def cmd_draft_caption(args):
     return 0
 
 
+def _approve_ig_fb_reel(target, media_url, size, caption, go):
+    print(f"  target    : IG Reel ({target['ig_reel_hook']}) + FB Reel ({target['fb_reel_hook']})")
+    if not go:
+        return {"ok": True, "dry_run": True}
+
+    wf = n8n_get(target["ig_reel_wf"])
+    set_assignment(wf, "Konfigurasi", "videoUrl", media_url)
+    set_assignment(wf, "Konfigurasi", "caption", caption)
+    n8n_put(target["ig_reel_wf"], wf)
+    print("  IG Reel: Konfigurasi di-update.")
+
+    wf2 = n8n_get(target["fb_reel_wf"])
+    set_assignment(wf2, "Konfigurasi", "caption", caption)
+    set_assignment(wf2, "Konfigurasi", "fileSize", size)
+    set_assignment(wf2, "Konfigurasi", "videoState", "PUBLISHED")
+    set_param(wf2, "Gdrive: download video", "url", media_url)
+    n8n_put(target["fb_reel_wf"], wf2)
+    print("  FB Reel: Konfigurasi + node unduh di-update.")
+
+    code1, body1 = n8n_fire(target["ig_reel_hook"])
+    print(f"  IG Reel webhook fired: HTTP {code1} {body1[:120]}")
+    code2, body2 = n8n_fire(target["fb_reel_hook"])
+    print(f"  FB Reel webhook fired: HTTP {code2} {body2[:120]}")
+    return {"ok": True, "summary": f"IG Reel webhook: HTTP {code1}\nFB Reel webhook: HTTP {code2}"}
+
+
+def _approve_youtube(local_path, title, description, go):
+    if not title:
+        print("  target youtube: GAGAL -- WAJIB '--title' (judul publik, bukan nama file mentah).")
+        return {"ok": False}
+    if not local_path or not os.path.isfile(local_path):
+        print(f"  target youtube: GAGAL -- file lokal tak ada: {local_path}")
+        return {"ok": False}
+    print(f"  target youtube: title={title!r} privacy={'public (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
+    if not go:
+        return {"ok": True, "dry_run": True}
+
+    sys.path.insert(0, f"{HOME}/akses-vps/fb-page-editor")
+    import youtube_api_editor as yt  # noqa: E402  (import di sini -- modul privat, dipakai cuma utk target ini)
+
+    r = yt.upload_video(local_path, title, description, tags=None, privacy_status="public")
+    if not r.get("ok"):
+        err = r.get("error", "")
+        if "invalid_grant" in json.dumps(r):
+            print("  GAGAL -- token OAuth YouTube expired (mode Testing, refresh_token ~7 hari). Jalankan dulu:\n"
+                  "    ! python3 ~/akses-vps/fb-page-editor/reauth_youtube.py\n"
+                  "  lalu ulangi approve --go.")
+        else:
+            print(f"  upload YouTube gagal: {err}")
+        return {"ok": False}
+    video_id = r["video_id"]
+
+    # Verifikasi ulang (JANGAN percaya 200 OK mentah -- channels.update API
+    # YouTube pernah kedapatan diam2 mengabaikan field walau balas 200).
+    try:
+        access_token = yt._fresh_access_token()
+        ok2, data2 = yt._api(
+            "GET",
+            f"https://www.googleapis.com/youtube/v3/videos?part=snippet,status&id={video_id}",
+            access_token,
+        )
+        items = data2.get("items", []) if ok2 else []
+        if items:
+            real_title = items[0]["snippet"]["title"]
+            real_privacy = items[0]["status"]["privacyStatus"]
+            match = (real_title == title and real_privacy == "public")
+            print(f"  verifikasi videos.list: title={real_title!r} privacy={real_privacy} "
+                  f"{'(COCOK)' if match else '(!! TAK COCOK dgn yg diminta)'}")
+        else:
+            print(f"  WARN: verifikasi videos.list gagal/kosong ({data2}) -- cek manual di Studio.")
+    except Exception as e:
+        print(f"  WARN: verifikasi videos.list error: {e}")
+
+    return {"ok": True, "summary": f"YouTube: https://youtu.be/{video_id}", "video_id": video_id}
+
+
 def cmd_approve(args):
     state = load_state()
     entry = state.get(args.name)
     if not entry:
         print(f"'{args.name}' tak ditemukan di state (jalankan 'scan' dulu, atau cek 'list').")
         return 1
-    media_url = entry["media_url"]
-    size = entry["size"]
-    caption = args.caption
+    account = entry.get("account")
+    if not account or account not in ACCOUNTS:
+        print(f"'{args.name}' tak punya 'account' yg dikenal (entri lama pra-migrasi?) -- "
+              "approve otomatis multi-akun tak berlaku utk entri ini, tangani manual.")
+        return 1
 
-    print(f"=== Rencana publish '{args.name}' ===")
-    print(f"  media_url : {media_url}")
-    print(f"  fileSize  : {size}")
+    media_url = entry.get("media_url")
+    local_path = entry.get("local_path")
+    size = entry.get("size")
+    caption = args.caption
+    label = ACCOUNTS[account]["label"]
+
+    print(f"=== Rencana publish '{args.name}' [{label}] ===")
+    if media_url:
+        print(f"  media_url : {media_url}")
     print(f"  caption   : {caption[:80]}{'...' if len(caption) > 80 else ''}")
-    print(f"  target    : IG Reel ({IG_REEL_HOOK}) + FB Reel ({FB_REEL_HOOK})")
+
+    results = []
+    for target in account_targets(account):
+        if target["type"] == "ig_fb_reel":
+            results.append(_approve_ig_fb_reel(target, media_url, size, caption, args.go))
+        elif target["type"] == "youtube":
+            results.append(_approve_youtube(local_path, args.title, caption, args.go))
+        else:
+            print(f"  target tak dikenal: {target['type']}")
+            results.append({"ok": False})
+
     if not args.go:
         print("\n[DRY-RUN] Tak ada yang diubah/dipublish. Tambahkan --go utk eksekusi nyata.")
         return 0
 
-    wf = n8n_get(IG_REEL_WF)
-    set_assignment(wf, "Konfigurasi", "videoUrl", media_url)
-    set_assignment(wf, "Konfigurasi", "caption", caption)
-    n8n_put(IG_REEL_WF, wf)
-    print("IG Reel: Konfigurasi di-update.")
-
-    wf2 = n8n_get(FB_REEL_WF)
-    set_assignment(wf2, "Konfigurasi", "caption", caption)
-    set_assignment(wf2, "Konfigurasi", "fileSize", size)
-    set_assignment(wf2, "Konfigurasi", "videoState", "PUBLISHED")
-    set_param(wf2, "Gdrive: download video", "url", media_url)
-    n8n_put(FB_REEL_WF, wf2)
-    print("FB Reel: Konfigurasi + node unduh di-update.")
-
-    code1, body1 = n8n_fire(IG_REEL_HOOK)
-    print(f"IG Reel webhook fired: HTTP {code1} {body1[:120]}")
-    code2, body2 = n8n_fire(FB_REEL_HOOK)
-    print(f"FB Reel webhook fired: HTTP {code2} {body2[:120]}")
-
-    entry["status"] = "published"
+    all_ok = all(r.get("ok") for r in results)
+    entry["status"] = "published" if all_ok else "partial-failure"
     entry["published_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     entry["caption"] = caption
     save_state(state)
 
+    summary_lines = [r.get("summary", "") for r in results if r.get("summary")]
+    status_emoji = "✅" if all_ok else "⚠️"
     telegram(
-        f"✅ Dipublish: {args.name}\nIG Reel webhook: HTTP {code1}\nFB Reel webhook: HTTP {code2}\n"
-        "Cek manual akun Go Go Bud utk konfirmasi tayang (verifikasi Graph API, jangan percaya status webhook saja)."
+        f"{status_emoji} [{label}] {args.name}:\n" + "\n".join(summary_lines) +
+        f"\n\nCek manual akun {label} utk konfirmasi tayang (jangan percaya status API saja)."
     )
-    return 0
+    return 0 if all_ok else 1
 
 
 def main():
@@ -336,8 +507,9 @@ def main():
     p_draft.add_argument("name")
     p_draft.add_argument("--story", required=True, help="path ke <job>.story-script.md")
     p_appr = sub.add_parser("approve")
-    p_appr.add_argument("name")
-    p_appr.add_argument("caption")
+    p_appr.add_argument("name", help="kunci state komposit '<account>/<filename>' (lihat 'list')")
+    p_appr.add_argument("caption", help="caption IG/FB dan/atau description YouTube")
+    p_appr.add_argument("--title", default=None, help="WAJIB utk akun bertarget youtube (judul publik video)")
     p_appr.add_argument("--go", action="store_true")
     args = ap.parse_args()
     fn = {"scan": cmd_scan, "list": cmd_list, "skip": cmd_skip,

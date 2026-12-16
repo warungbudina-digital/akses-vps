@@ -8,12 +8,19 @@
 # ⚠️ Library musik VN MOD MATI (cloud gated) -> musik DITAMBAH via ffmpeg (bukan di VN).
 # Klip Pexels sendiri sudah punya track audio; --music menambah bed musik di atasnya.
 #
-# Pakai: vn_export_gdrive.sh [--music FILE.mp3] [--name out.mp4] [--remote gfootage:VN-exports/]
+# ✅ 2026-12-17: premiere_pipeline.py kini multi-akun, scan per-subfolder
+# `VN-exports/<account>/` (BUKAN lagi flat VN-exports/ -- file di root tak
+# diproses, cuma di-WARN tiap tick cron). Default --remote di bawah arahkan
+# ke akun "go-go-bud" (akun asal skrip ini) -- utk akun lain pakai
+# --remote gfootage:VN-exports/<account>/ eksplisit, mis.
+# --remote gfootage:VN-exports/clipper-gogobud/
+#
+# Pakai: vn_export_gdrive.sh [--music FILE.mp3] [--name out.mp4] [--remote gfootage:VN-exports/go-go-bud/]
 # Env: RN7_IP(10.66.66.6) RN7_PORT(auto) CONTAINER(tool-appium-appium-1) TOOL_APPIUM(~/tool-appium)
 #      C50_SOCK(/tmp/c50.sock) C50_HOST(warungbudina@10.66.66.50)
 set -uo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-MUSIC="" ; NAME="vn-export-$(date -u +%Y%m%d-%H%M%S).mp4" ; REMOTE="gfootage:VN-exports/"
+MUSIC="" ; NAME="vn-export-$(date -u +%Y%m%d-%H%M%S).mp4" ; REMOTE="gfootage:VN-exports/go-go-bud/"
 MVOL=0.7 ; CVOL=0.8
 while [ $# -gt 0 ]; do case "$1" in
   --music) MUSIC="${2:-}"; shift;; --name) NAME="${2:-}"; shift;;
