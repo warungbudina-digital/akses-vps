@@ -19,13 +19,16 @@ akun baru ke depan = tambah 1 entri ACCOUNTS, TANPA ubah logic inti.
     `h4YUhSXfOMNrO6qc`/`dzpcInyH7wgRAuOO` dikonfirmasi pakai kredensial akun
     ini -- pageId 896095410254698 / igUserId 17841479957876463, BUKAN punya
     Clipper gogobud).
-  - `clipper-gogobud`: target `youtube` (BARU, reuse PENUH
-    `youtube_api_editor.py` -- kredensial `~/.config/clawapp810-youtube/`,
-    channel "claw app2"). IG/FB Reel utk akun ini BELUM ada (perlu workflow
-    n8n baru dgn page/IG token Clipper gogobud sendiri -- FB Page
-    61595521889739 / IG @clippergogobud -- TODO terpisah, lihat
-    project_clipper_gogobud_branding.md soal login clawapp2 kena captcha
-    Arkose di browser-automation).
+  - `clipper-gogobud`: 4 target -- `youtube` (reuse `youtube_api_editor.py`,
+    kredensial `~/.config/clawapp810-youtube/`, channel "claw app2");
+    `fb_video_direct` (video Page BIASA, bukan Reel -- Reels API keras batas
+    90dtk, video kita 162-432dtk); `ig_reel_direct` (Reel, satu2nya media_type
+    video yg didukung API IG); `threads_direct` (post Threads, WAJIB <=300dtk
+    & <=1GB -- dicek ffprobe sebelum upload, video >300dtk di-skip permanen,
+    BUKAN gagal). Ketiga target BARU (bukan youtube) reuse `meta_graph_api.py`/
+    `threads_api.py` (fb-page-editor/, token Clipper gogobud sendiri) --
+    TERPISAH TOTAL dari n8n yg dipakai go-go-bud. Detail/histori lengkap di
+    project_clipper_gogobud_branding.md.
 
 Nama entri state kini KOMPOSIT `<account>/<filename>` (dulu cuma filename)
 supaya video bernama sama di 2 akun tak bentrok. Entri lama sebelum migrasi
@@ -110,6 +113,7 @@ ACCOUNTS = {
             {"type": "youtube"},
             {"type": "fb_video_direct"},
             {"type": "ig_reel_direct"},
+            {"type": "threads_direct"},
         ],
     },
 }
@@ -556,6 +560,87 @@ def _approve_ig_reel_direct(local_path, caption, go):
     return {"ok": True, "summary": f"IG Reel: media_id {media_id}", "media_id": media_id}
 
 
+def _video_duration_seconds(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", path],
+        capture_output=True, text=True, timeout=30,
+    )
+    return float(out.stdout.strip())
+
+
+def _approve_threads_direct(local_path, caption, go):
+    """Target BARU (2026-12-17) khusus Clipper gogobud: post ke Threads
+    @clippergogobud lewat threads_api.py (graph.threads.net, token TERPISAH
+    TOTAL dari FB/IG -- sudah proven live 7/12 utk job-10-clip1/2). Spek
+    resmi Threads (dicek via threads_api.py docstring, dibuat 7/12 dari
+    dokumentasi resmi): video maks 300 DETIK & 1GB -- BEDA dari FB (video
+    biasa, nol batas durasi praktis) & IG Reel (maks 15 menit). WAJIB dicek
+    duration lokal dgn ffprobe SEBELUM upload -- kalau >300dtk, SKIP dgn
+    pesan jelas (bukan coba upload lalu gagal samar di sisi Meta). Reuse
+    staging publik SAMA PERSIS dgn ig_reel_direct (nama file identik) --
+    kalau IG sudah stage duluan, tinggal pakai hardlink yg sama, nol biaya
+    disk tambahan (1 filesystem)."""
+    if not local_path or not os.path.isfile(local_path):
+        print(f"  target threads_direct: GAGAL -- file lokal tak ada: {local_path}")
+        return {"ok": False}
+
+    duration = _video_duration_seconds(local_path)
+    size = os.path.getsize(local_path)
+    if duration > 300:
+        print(f"  target threads_direct: DILEWATI -- durasi {duration:.0f}dtk > batas Threads 300dtk "
+              "(video ini TERLALU PANJANG utk Threads, bukan masalah IG/FB).")
+        return {"ok": True, "skipped_permanently": True,
+                "summary": f"Threads: dilewati (durasi {duration:.0f}dtk > 300dtk)"}
+    if size > 1024 * 1024 * 1024:
+        print(f"  target threads_direct: DILEWATI -- ukuran {size} byte > batas Threads 1GB.")
+        return {"ok": True, "skipped_permanently": True,
+                "summary": f"Threads: dilewati (ukuran {size} byte > 1GB)"}
+
+    print(f"  target threads_direct: post ke Threads @clippergogobud (durasi {duration:.0f}dtk, OK) "
+          f"privacy={'PUBLIC (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
+    if not go:
+        return {"ok": True, "dry_run": True}
+
+    sys.path.insert(0, f"{HOME}/akses-vps/fb-page-editor")
+    import threads_api as threads  # noqa: E402
+
+    print("  [Threads] staging video ke ig-media/ (hardlink, publik, reuse nama sama dgn ig_reel_direct)...")
+    os.makedirs(IGMEDIA_DIR, exist_ok=True)
+    staged_name = f"clipper-gogobud-direct__{os.path.basename(local_path)}"
+    dest = f"{IGMEDIA_DIR}/{staged_name}"
+    if not os.path.exists(dest):
+        os.link(local_path, dest)
+    video_url = f"{MEDIA_BASE}/{staged_name}"
+
+    rc = threads.create_container(caption, video_url=video_url, media_type="VIDEO")
+    if not rc.get("ok"):
+        print(f"  [Threads] create container GAGAL: {rc.get('error')}")
+        return {"ok": False}
+    creation_id = rc["creation_id"]
+    print(f"  [Threads] creation_id={creation_id}, polling status tiap 15dtk sampai FINISHED (maks ~10 menit)...")
+    status = None
+    for _ in range(40):
+        time.sleep(15)
+        rs = threads.container_status(creation_id)
+        status = rs.get("status") if rs.get("ok") else None
+        if status in ("FINISHED", "ERROR", "EXPIRED"):
+            break
+    if status != "FINISHED":
+        print(f"  [Threads] GAGAL/timeout -- status terakhir={status}, creation_id={creation_id}")
+        return {"ok": False, "creation_id": creation_id}
+    rp = threads.publish(creation_id)
+    if not rp.get("ok"):
+        print(f"  [Threads] publish GAGAL: {rp.get('error')}")
+        return {"ok": False, "creation_id": creation_id}
+    media_id = rp["media_id"]
+    perma = threads.get_permalink(media_id)
+    permalink = perma.get("permalink") if perma.get("ok") else None
+    print(f"  [Threads] PUBLISHED -- media_id={media_id} permalink={permalink}")
+    return {"ok": True, "summary": f"Threads: media_id {media_id}" + (f" {permalink}" if permalink else ""),
+            "media_id": media_id}
+
+
 def cmd_approve(args):
     state = load_state()
     entry = state.get(args.name)
@@ -585,8 +670,12 @@ def cmd_approve(args):
         ttype = target["type"]
         prev = done.get(ttype)
         if prev and prev.get("ok") and not prev.get("dry_run") and not args.force:
-            print(f"  target {ttype}: SUDAH published sebelumnya ({prev.get('summary', '(tanpa ringkasan)')}) "
-                  "-- dilewati, pakai --force utk upload/publish ULANG (duplikat nyata).")
+            if prev.get("skipped_permanently"):
+                print(f"  target {ttype}: DILEWATI PERMANEN sebelumnya ({prev.get('summary', '(tanpa ringkasan)')}) "
+                      "-- BUKAN sudah published, cuma tak memenuhi syarat platform (mis. durasi).")
+            else:
+                print(f"  target {ttype}: SUDAH published sebelumnya ({prev.get('summary', '(tanpa ringkasan)')}) "
+                      "-- dilewati, pakai --force utk upload/publish ULANG (duplikat nyata).")
             results.append({"ok": True, "skipped": True})
             continue
         try:
@@ -598,6 +687,8 @@ def cmd_approve(args):
                 r = _approve_fb_video_direct(local_path, args.title, caption, args.go)
             elif ttype == "ig_reel_direct":
                 r = _approve_ig_reel_direct(local_path, caption, args.go)
+            elif ttype == "threads_direct":
+                r = _approve_threads_direct(local_path, caption, args.go)
             else:
                 print(f"  target tak dikenal: {ttype}")
                 r = {"ok": False}
