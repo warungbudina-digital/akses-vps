@@ -628,7 +628,18 @@ def _approve_threads_direct(local_path, caption, go):
         os.link(local_path, dest)
     video_url = f"{MEDIA_BASE}/{staged_name}"
 
-    rc = threads.create_container(caption, video_url=video_url, media_type="VIDEO")
+    # ✅17/12: Threads API batasi text MAKS 500 karakter -- caption asli (ditulis
+    # utk YouTube/FB/IG, jauh lebih longgar) HAMPIR SELALU lebih panjang dari
+    # itu (terbukti: 5 dari 5 caption job yg dicoba > 500 char). Potong di
+    # batas kata biar tak mentah di tengah kata, simpan hook pembuka (bagian
+    # paling penting scr algoritma engagement), tambah "..." kalau terpotong.
+    threads_caption = caption
+    if len(threads_caption) > 500:
+        cut = threads_caption[:497].rsplit(" ", 1)[0]
+        threads_caption = cut + "..."
+        print(f"  [Threads] caption dipotong {len(caption)} -> {len(threads_caption)} char (batas Threads 500).")
+
+    rc = threads.create_container(threads_caption, video_url=video_url, media_type="VIDEO")
     if not rc.get("ok"):
         print(f"  [Threads] create container GAGAL: {rc.get('error')}")
         return {"ok": False}
