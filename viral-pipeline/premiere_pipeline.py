@@ -503,18 +503,33 @@ def _approve_ig_reel_direct(local_path, caption, go):
     """Target BARU (2026-12-17) khusus Clipper gogobud: IG Reel lewat Meta
     Graph API langsung -- REELS adalah SATU-SATUNYA media_type video yg
     didukung API IG sekarang (media_type=VIDEO dihentikan 9 Nov 2023), jadi
-    dipakai meski video landscape 16:9 (spek IG Reel: maks 15 menit/300MB,
-    video job-X 162-432dtk/<=157MB MASUK batas -- cuma akan letterbox krn
-    bukan 9:16, bukan soal gagal API). Butuh video_url publik -- di-hardlink
-    ke ig-media/ (nama 'clipper-gogobud-direct__<filename>', idempotent)
-    baru create+poll+publish, pola sama persis stage_for_ig()/create-ig/
-    publish-ig di social_publish_meta.py. Poll tiap 20dtk (bukan 5dtk) sampai
-    ~13 menit (video terpanjang 432dtk/157MB butuh waktu proses lebih lama
-    dari Reel pendek biasa)."""
+    dipakai meski video landscape 16:9 (spek IG Reel resmi: maks 15 menit/
+    900dtk & 300MB). ✅17/12: dulu cuma ASUMSI di komentar "video job-X pasti
+    masuk batas" -- TERBUKTI SALAH begitu job-10 baru (34 menit/1,1GB,
+    hasil export VN Editor) muncul, jauh di luar batas. WAJIB dicek ffprobe+
+    ukuran file SEBELUM upload (pola sama spt threads_direct), video yg
+    tak muat di-skip PERMANEN, bukan dicoba lalu gagal samar. Butuh video_url
+    publik -- di-hardlink ke ig-media/ (nama 'clipper-gogobud-direct__
+    <filename>', idempotent) baru create+poll+publish, pola sama persis
+    stage_for_ig()/create-ig/publish-ig di social_publish_meta.py. Poll
+    tiap 20dtk (bukan 5dtk) sampai ~13 menit (video terpanjang yg LOLOS
+    batas durasi butuh waktu proses lebih lama dari Reel pendek biasa)."""
     if not local_path or not os.path.isfile(local_path):
         print(f"  target ig_reel_direct: GAGAL -- file lokal tak ada: {local_path}")
         return {"ok": False}
-    print(f"  target ig_reel_direct: IG Reel (Graph API langsung, Clipper gogobud) "
+
+    duration = _video_duration_seconds(local_path)
+    size = os.path.getsize(local_path)
+    if duration > 900:
+        print(f"  target ig_reel_direct: DILEWATI -- durasi {duration:.0f}dtk > batas IG Reels 900dtk (15 menit).")
+        return {"ok": True, "skipped_permanently": True,
+                "summary": f"IG Reel: dilewati (durasi {duration:.0f}dtk > 900dtk)"}
+    if size > 300 * 1024 * 1024:
+        print(f"  target ig_reel_direct: DILEWATI -- ukuran {size} byte > batas IG Reels 300MB.")
+        return {"ok": True, "skipped_permanently": True,
+                "summary": f"IG Reel: dilewati (ukuran {size} byte > 300MB)"}
+
+    print(f"  target ig_reel_direct: IG Reel (Graph API langsung, Clipper gogobud, durasi {duration:.0f}dtk OK) "
           f"privacy={'PUBLIC (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
     if not go:
         return {"ok": True, "dry_run": True}
