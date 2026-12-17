@@ -479,11 +479,13 @@ def _approve_fb_video_direct(local_path, title, description, go):
     sys.path.insert(0, f"{HOME}/akses-vps/fb-page-editor")
     import meta_graph_api as meta  # noqa: E402
 
-    print("  [FB] upload video Page (sekali-jalan, langsung publik begitu selesai)...")
+    print("  [FB] upload video Page (resumable chunked, langsung publik begitu selesai)...")
     rfb = meta.fb_video_upload(local_path, title, description)
     if not rfb.get("ok"):
-        print(f"  [FB] GAGAL: {rfb.get('error')}")
-        return {"ok": False}
+        vid = rfb.get("video_id")
+        print(f"  [FB] GAGAL: {rfb.get('error')}"
+              + (f" (video_id={vid} -- cek manual sebelum retry, mungkin sudah terbuat)" if vid else ""))
+        return {"ok": False, "video_id": vid}
     video_id = rfb["video_id"]
     st = meta.fb_video_status(video_id)
     print(f"  [FB] video_id={video_id} status={st.get('status') if st.get('ok') else st.get('error')} "
@@ -587,20 +589,25 @@ def cmd_approve(args):
                   "-- dilewati, pakai --force utk upload/publish ULANG (duplikat nyata).")
             results.append({"ok": True, "skipped": True})
             continue
-        if ttype == "ig_fb_reel":
-            r = _approve_ig_fb_reel(target, media_url, size, caption, args.go)
-        elif ttype == "youtube":
-            r = _approve_youtube(local_path, args.title, caption, args.go, thumbnail=args.thumbnail)
-        elif ttype == "fb_video_direct":
-            r = _approve_fb_video_direct(local_path, args.title, caption, args.go)
-        elif ttype == "ig_reel_direct":
-            r = _approve_ig_reel_direct(local_path, caption, args.go)
-        else:
-            print(f"  target tak dikenal: {ttype}")
-            r = {"ok": False}
+        try:
+            if ttype == "ig_fb_reel":
+                r = _approve_ig_fb_reel(target, media_url, size, caption, args.go)
+            elif ttype == "youtube":
+                r = _approve_youtube(local_path, args.title, caption, args.go, thumbnail=args.thumbnail)
+            elif ttype == "fb_video_direct":
+                r = _approve_fb_video_direct(local_path, args.title, caption, args.go)
+            elif ttype == "ig_reel_direct":
+                r = _approve_ig_reel_direct(local_path, caption, args.go)
+            else:
+                print(f"  target tak dikenal: {ttype}")
+                r = {"ok": False}
+        except Exception as e:
+            print(f"  target {ttype}: EXCEPTION -- {e}")
+            r = {"ok": False, "error": str(e)}
         results.append(r)
         if args.go and r.get("ok") and not r.get("dry_run"):
             done[ttype] = r
+            save_state(state)
 
     if not args.go:
         print("\n[DRY-RUN] Tak ada yang diubah/dipublish. Tambahkan --go utk eksekusi nyata.")

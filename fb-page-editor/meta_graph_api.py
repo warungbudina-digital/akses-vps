@@ -29,8 +29,10 @@ fetch Meta -- job-10 videonya cuma ada lokal di hub, BELUM ada hosting
 publik utk ini, jadi fungsi ig_* di sini SIAP PAKAI tapi caller (social_
 publish_meta.py) belum punya cara kirim video_url nyata sampai ada
 keputusan hosting."""
+import http.client
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -74,6 +76,8 @@ def _post(url, params):
             return True, json.loads(resp.read())
     except urllib.error.HTTPError as e:
         return False, _safe_json(e.read())
+    except (OSError, http.client.HTTPException) as e:
+        return False, {"network_error": repr(e)}
 
 
 def _safe_json(raw):
@@ -149,49 +153,127 @@ def fb_reel_upload(video_path, description, video_state="DRAFT"):
     return {"ok": True, "video_id": video_id, "video_state": video_state}
 
 
-def fb_video_upload(video_path, title, description):
-    """(2026-12-17) Post video BIASA ke Page (BUKAN Reel) -- endpoint
-    /{page_id}/videos. Dipakai krn FB Reels API keras batas 3-90dtk (cek
-    resmi developers.facebook.com/documentation/video-api/guides/reels-
-    publishing), sementara video job-X ini 162-432dtk landscape 1920x1080 --
-    produk yg benar utk ini ya video Page biasa, bukan Reel. Multipart/
-    form-data (field 'source'), single-shot (bukan resumable chunked) --
-    file kita <=157MB, pola sama spt fb_reel_upload yg sudah terbukti jalan
-    di skala serupa (PUT 1x, timeout besar), JANGAN dianggap setara resumable
-    upload resmi Meta (itu utk file >1GB/koneksi lambat, belum perlu di sini)."""
-    page_id, token = _page()
+def _multipart_body(fields, file_field, filename, file_bytes, file_content_type="application/octet-stream"):
     boundary = "----metaGraphBoundary" + os.urandom(8).hex()
-    with open(video_path, "rb") as f:
-        video_bytes = f.read()
 
     def _field(name, value):
         return (f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
                 f"{value}\r\n").encode()
 
-    body = b"".join([
-        _field("access_token", token),
-        _field("title", title or ""),
-        _field("description", description),
+    parts = [_field(k, v) for k, v in fields.items()]
+    parts.append(
         (f"--{boundary}\r\n"
-         f'Content-Disposition: form-data; name="source"; filename="{os.path.basename(video_path)}"\r\n'
-         f"Content-Type: video/mp4\r\n\r\n").encode(),
-        video_bytes,
-        f"\r\n--{boundary}--\r\n".encode(),
-    ])
+         f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+         f"Content-Type: {file_content_type}\r\n\r\n").encode()
+    )
+    parts.append(file_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(parts), boundary
 
+
+def _post_multipart(url, fields, file_field, filename, file_bytes, timeout=300):
+    body, boundary = _multipart_body(fields, file_field, filename, file_bytes)
     req = urllib.request.Request(
-        f"{GRAPH}/{page_id}/videos", data=body, method="POST",
+        url, data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=1800) as resp:
-            data = json.loads(resp.read())
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return True, json.loads(resp.read())
     except urllib.error.HTTPError as e:
-        return {"ok": False, "error": _safe_json(e.read())}
-    if "id" not in data:
-        return {"ok": False, "error": f"upload balas tanpa id: {data}"}
-    return {"ok": True, "video_id": data["id"]}
+        return False, _safe_json(e.read())
+    except (OSError, http.client.HTTPException) as e:
+        return False, {"network_error": repr(e)}
+
+
+def fb_video_upload(video_path, title, description):
+    """(2026-12-17) Post video BIASA ke Page (BUKAN Reel) -- endpoint
+    /{page_id}/videos. Dipakai krn FB Reels API keras batas 3-90dtk (cek
+    resmi developers.facebook.com/documentation/video-api/guides/reels-
+    publishing), sementara video job-X ini 162-432dtk landscape 1920x1080 --
+    produk yg benar utk ini ya video Page biasa, bukan Reel.
+
+    PAKAI RESUMABLE CHUNKED UPLOAD (upload_phase start/transfer/finish),
+    BUKAN single-shot POST -- single-shot (157MB sekali kirim) TERBUKTI
+    gagal 2x live (17/12, job-22): SSLEOFError di tengah sendall, koneksi
+    putus sebelum body besar selesai terkirim. Field/alur diverifikasi dari
+    source resmi Meta (facebook-python-business-sdk video_uploader.py, docs
+    developers.facebook.com tak reachable dari sandbox saat itu): start
+    balas start_offset/end_offset/upload_session_id/video_id; transfer
+    dikirim ulang per-chunk ukuran yg DITENTUKAN SERVER (loop sampai
+    start_offset==end_offset), field biner 'video_file_chunk'; title/
+    description dikirim di fase finish. Tiap request jauh lebih kecil drpd
+    157MB sekali kirim -> jauh lebih tahan putus-koneksi, dan kalau 1 chunk
+    gagal cuma chunk itu yg diulang (retry per-chunk), bukan upload ulang
+    dari nol."""
+    page_id, token = _page()
+    size = os.path.getsize(video_path)
+
+    ok, start_data = _post(f"{GRAPH}/{page_id}/videos", {
+        "upload_phase": "start",
+        "file_size": size,
+        "access_token": token,
+    })
+    if not ok or "upload_session_id" not in start_data:
+        return {"ok": False, "error": f"start gagal: {start_data}"}
+    session_id = start_data["upload_session_id"]
+    video_id = start_data["video_id"]
+    start_offset = int(start_data["start_offset"])
+    end_offset = int(start_data["end_offset"])
+
+    with open(video_path, "rb") as f:
+        while start_offset != end_offset:
+            f.seek(start_offset)
+            chunk = f.read(end_offset - start_offset)
+            attempts_left = 5
+            resumed = False
+            while True:
+                ok, resp = _post_multipart(
+                    f"{GRAPH}/{page_id}/videos",
+                    {
+                        "upload_phase": "transfer",
+                        "start_offset": start_offset,
+                        "upload_session_id": session_id,
+                        "access_token": token,
+                    },
+                    "video_file_chunk", os.path.basename(video_path), chunk,
+                    timeout=300,
+                )
+                if ok and "start_offset" in resp and "end_offset" in resp:
+                    break
+                # Meta subcode 1363037: respons error bawa offset resmi utk
+                # dilanjutkan -- JANGAN kirim ulang chunk/offset yg sama.
+                err_data = (resp.get("error") or {}).get("error_data") if isinstance(resp, dict) else None
+                if err_data and "start_offset" in err_data and "end_offset" in err_data:
+                    start_offset = int(err_data["start_offset"])
+                    end_offset = int(err_data["end_offset"])
+                    resumed = True
+                    break
+                attempts_left -= 1
+                if attempts_left <= 0:
+                    _post(f"{GRAPH}/{page_id}/videos", {
+                        "upload_phase": "cancel",
+                        "upload_session_id": session_id,
+                        "access_token": token,
+                    })
+                    return {"ok": False, "error": f"transfer gagal @offset {start_offset}: {resp}",
+                            "video_id": video_id}
+                time.sleep(2)
+            if not resumed:
+                start_offset = int(resp["start_offset"])
+                end_offset = int(resp["end_offset"])
+
+    ok, fin = _post(f"{GRAPH}/{page_id}/videos", {
+        "upload_phase": "finish",
+        "upload_session_id": session_id,
+        "title": title or "",
+        "description": description,
+        "access_token": token,
+    })
+    if not ok or not fin.get("success"):
+        return {"ok": False, "error": f"finish gagal: {fin}", "video_id": video_id}
+    return {"ok": True, "video_id": video_id}
 
 
 def fb_video_status(video_id):
