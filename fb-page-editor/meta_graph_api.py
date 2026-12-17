@@ -149,6 +149,65 @@ def fb_reel_upload(video_path, description, video_state="DRAFT"):
     return {"ok": True, "video_id": video_id, "video_state": video_state}
 
 
+def fb_video_upload(video_path, title, description):
+    """(2026-12-17) Post video BIASA ke Page (BUKAN Reel) -- endpoint
+    /{page_id}/videos. Dipakai krn FB Reels API keras batas 3-90dtk (cek
+    resmi developers.facebook.com/documentation/video-api/guides/reels-
+    publishing), sementara video job-X ini 162-432dtk landscape 1920x1080 --
+    produk yg benar utk ini ya video Page biasa, bukan Reel. Multipart/
+    form-data (field 'source'), single-shot (bukan resumable chunked) --
+    file kita <=157MB, pola sama spt fb_reel_upload yg sudah terbukti jalan
+    di skala serupa (PUT 1x, timeout besar), JANGAN dianggap setara resumable
+    upload resmi Meta (itu utk file >1GB/koneksi lambat, belum perlu di sini)."""
+    page_id, token = _page()
+    boundary = "----metaGraphBoundary" + os.urandom(8).hex()
+    with open(video_path, "rb") as f:
+        video_bytes = f.read()
+
+    def _field(name, value):
+        return (f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n").encode()
+
+    body = b"".join([
+        _field("access_token", token),
+        _field("title", title or ""),
+        _field("description", description),
+        (f"--{boundary}\r\n"
+         f'Content-Disposition: form-data; name="source"; filename="{os.path.basename(video_path)}"\r\n'
+         f"Content-Type: video/mp4\r\n\r\n").encode(),
+        video_bytes,
+        f"\r\n--{boundary}--\r\n".encode(),
+    ])
+
+    req = urllib.request.Request(
+        f"{GRAPH}/{page_id}/videos", data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": _safe_json(e.read())}
+    if "id" not in data:
+        return {"ok": False, "error": f"upload balas tanpa id: {data}"}
+    return {"ok": True, "video_id": data["id"]}
+
+
+def fb_video_status(video_id):
+    """Cek status processing video Page biasa -- field 'status' (struktur
+    beda dari Reels' publishing_phase, JANGAN disamakan -- selalu print
+    mentah dan baca manual, jangan asumsikan sub-field tanpa verifikasi)."""
+    _, token = _page()
+    ok, data = _get(f"{GRAPH}/{video_id}", {
+        "fields": "status,permalink_url",
+        "access_token": token,
+    })
+    if not ok:
+        return {"ok": False, "error": data}
+    return {"ok": True, "status": data.get("status"), "permalink_url": data.get("permalink_url")}
+
+
 def fb_reel_delete(video_id):
     """Hapus video/Reel -- DELETE node standar Graph API (terdokumentasi utk
     SEMUA tipe video object, bukan asumsi spt fb_reel_set_state). Dipakai sbg

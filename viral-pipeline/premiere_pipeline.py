@@ -108,6 +108,8 @@ ACCOUNTS = {
         "label": "Clipper gogobud",
         "targets": [
             {"type": "youtube"},
+            {"type": "fb_video_direct"},
+            {"type": "ig_reel_direct"},
         ],
     },
 }
@@ -459,6 +461,99 @@ def _approve_youtube(local_path, title, description, go, thumbnail=None):
     return {"ok": True, "summary": f"YouTube: https://youtu.be/{video_id}{thumb_summary}", "video_id": video_id}
 
 
+def _approve_fb_video_direct(local_path, title, description, go):
+    """Target BARU (2026-12-17) khusus Clipper gogobud: post video BIASA ke
+    Page (BUKAN Reel) lewat Meta Graph API langsung (meta_graph_api.py,
+    kredensial ~/.config/meta-clipper-gogobud/app.env). FB Reels API keras
+    batas 3-90dtk (dicek resmi developers.facebook.com) -- video job-X 162-
+    432dtk landscape, JAUH di luar itu, jadi dipakai endpoint /videos biasa,
+    bukan /video_reels (keputusan user 17/12 setelah cek spek resmi)."""
+    if not local_path or not os.path.isfile(local_path):
+        print(f"  target fb_video_direct: GAGAL -- file lokal tak ada: {local_path}")
+        return {"ok": False}
+    print(f"  target fb_video_direct: post video Page biasa (Graph API langsung, Clipper gogobud) "
+          f"privacy={'PUBLIC (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
+    if not go:
+        return {"ok": True, "dry_run": True}
+
+    sys.path.insert(0, f"{HOME}/akses-vps/fb-page-editor")
+    import meta_graph_api as meta  # noqa: E402
+
+    print("  [FB] upload video Page (sekali-jalan, langsung publik begitu selesai)...")
+    rfb = meta.fb_video_upload(local_path, title, description)
+    if not rfb.get("ok"):
+        print(f"  [FB] GAGAL: {rfb.get('error')}")
+        return {"ok": False}
+    video_id = rfb["video_id"]
+    st = meta.fb_video_status(video_id)
+    print(f"  [FB] video_id={video_id} status={st.get('status') if st.get('ok') else st.get('error')} "
+          f"permalink={st.get('permalink_url')}")
+    return {"ok": True, "summary": f"FB Video: video_id {video_id}"
+                                    f"{' ' + st.get('permalink_url', '') if st.get('permalink_url') else ''}",
+            "video_id": video_id}
+
+
+def _approve_ig_reel_direct(local_path, caption, go):
+    """Target BARU (2026-12-17) khusus Clipper gogobud: IG Reel lewat Meta
+    Graph API langsung -- REELS adalah SATU-SATUNYA media_type video yg
+    didukung API IG sekarang (media_type=VIDEO dihentikan 9 Nov 2023), jadi
+    dipakai meski video landscape 16:9 (spek IG Reel: maks 15 menit/300MB,
+    video job-X 162-432dtk/<=157MB MASUK batas -- cuma akan letterbox krn
+    bukan 9:16, bukan soal gagal API). Butuh video_url publik -- di-hardlink
+    ke ig-media/ (nama 'clipper-gogobud-direct__<filename>', idempotent)
+    baru create+poll+publish, pola sama persis stage_for_ig()/create-ig/
+    publish-ig di social_publish_meta.py. Poll tiap 20dtk (bukan 5dtk) sampai
+    ~13 menit (video terpanjang 432dtk/157MB butuh waktu proses lebih lama
+    dari Reel pendek biasa)."""
+    if not local_path or not os.path.isfile(local_path):
+        print(f"  target ig_reel_direct: GAGAL -- file lokal tak ada: {local_path}")
+        return {"ok": False}
+    print(f"  target ig_reel_direct: IG Reel (Graph API langsung, Clipper gogobud) "
+          f"privacy={'PUBLIC (UPLOAD NYATA)' if go else 'DRY-RUN (tak upload)'}")
+    if not go:
+        return {"ok": True, "dry_run": True}
+
+    sys.path.insert(0, f"{HOME}/akses-vps/fb-page-editor")
+    import meta_graph_api as meta  # noqa: E402
+
+    print("  [IG] staging video ke ig-media/ (hardlink, publik, perlu utk Meta fetch)...")
+    os.makedirs(IGMEDIA_DIR, exist_ok=True)
+    staged_name = f"clipper-gogobud-direct__{os.path.basename(local_path)}"
+    dest = f"{IGMEDIA_DIR}/{staged_name}"
+    if os.path.exists(dest):
+        os.remove(dest)
+    os.link(local_path, dest)
+    video_url = f"{MEDIA_BASE}/{staged_name}"
+
+    rc = meta.ig_create_container(video_url, caption)
+    if not rc.get("ok"):
+        print(f"  [IG] create container GAGAL: {rc.get('error')}")
+        return {"ok": False}
+    creation_id = rc["creation_id"]
+    print(f"  [IG] creation_id={creation_id}, polling status_code tiap 20dtk sampai FINISHED (maks ~13 menit)...")
+    code = None
+    for _ in range(40):
+        time.sleep(20)
+        rs = meta.ig_container_status(creation_id)
+        code = rs.get("status_code") if rs.get("ok") else None
+        if code in ("FINISHED", "ERROR"):
+            break
+    if code != "FINISHED":
+        print(f"  [IG] GAGAL/timeout -- status_code terakhir={code}, creation_id={creation_id} "
+              f"(cek manual: python3 -c \"...meta.ig_container_status('{creation_id}')\")")
+        return {"ok": False, "creation_id": creation_id}
+    rp = meta.ig_publish(creation_id)
+    if not rp.get("ok"):
+        print(f"  [IG] publish GAGAL: {rp.get('error')}")
+        return {"ok": False, "creation_id": creation_id}
+    media_id = rp["media_id"]
+    print(f"  [IG] PUBLISHED -- ig_media_id={media_id}")
+    # file tetap di ig-media/ (TAK dihapus di sini) -- cleanup manual spt
+    # pola cleanup-ig di social_publish_meta.py, biar aman kalau Meta masih
+    # perlu fetch ulang.
+    return {"ok": True, "summary": f"IG Reel: media_id {media_id}", "media_id": media_id}
+
+
 def cmd_approve(args):
     state = load_state()
     entry = state.get(args.name)
@@ -482,15 +577,30 @@ def cmd_approve(args):
         print(f"  media_url : {media_url}")
     print(f"  caption   : {caption[:80]}{'...' if len(caption) > 80 else ''}")
 
+    done = entry.setdefault("targets_published", {})
     results = []
     for target in account_targets(account):
-        if target["type"] == "ig_fb_reel":
-            results.append(_approve_ig_fb_reel(target, media_url, size, caption, args.go))
-        elif target["type"] == "youtube":
-            results.append(_approve_youtube(local_path, args.title, caption, args.go, thumbnail=args.thumbnail))
+        ttype = target["type"]
+        prev = done.get(ttype)
+        if prev and prev.get("ok") and not prev.get("dry_run") and not args.force:
+            print(f"  target {ttype}: SUDAH published sebelumnya ({prev.get('summary', '(tanpa ringkasan)')}) "
+                  "-- dilewati, pakai --force utk upload/publish ULANG (duplikat nyata).")
+            results.append({"ok": True, "skipped": True})
+            continue
+        if ttype == "ig_fb_reel":
+            r = _approve_ig_fb_reel(target, media_url, size, caption, args.go)
+        elif ttype == "youtube":
+            r = _approve_youtube(local_path, args.title, caption, args.go, thumbnail=args.thumbnail)
+        elif ttype == "fb_video_direct":
+            r = _approve_fb_video_direct(local_path, args.title, caption, args.go)
+        elif ttype == "ig_reel_direct":
+            r = _approve_ig_reel_direct(local_path, caption, args.go)
         else:
-            print(f"  target tak dikenal: {target['type']}")
-            results.append({"ok": False})
+            print(f"  target tak dikenal: {ttype}")
+            r = {"ok": False}
+        results.append(r)
+        if args.go and r.get("ok") and not r.get("dry_run"):
+            done[ttype] = r
 
     if not args.go:
         print("\n[DRY-RUN] Tak ada yang diubah/dipublish. Tambahkan --go utk eksekusi nyata.")
@@ -527,6 +637,8 @@ def main():
     p_appr.add_argument("--title", default=None, help="WAJIB utk akun bertarget youtube (judul publik video)")
     p_appr.add_argument("--thumbnail", default=None, help="opsional, path lokal gambar thumbnail custom (target youtube saja)")
     p_appr.add_argument("--go", action="store_true")
+    p_appr.add_argument("--force", action="store_true",
+                         help="upload/publish ULANG target yg sudah pernah sukses (duplikat nyata di platform)")
     args = ap.parse_args()
     fn = {"scan": cmd_scan, "list": cmd_list, "skip": cmd_skip,
           "draft-caption": cmd_draft_caption, "approve": cmd_approve}[args.cmd]
