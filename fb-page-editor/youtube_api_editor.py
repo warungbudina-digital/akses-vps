@@ -168,6 +168,24 @@ def set_privacy(video_id, privacy_status):
     return {"ok": True, "result": res}
 
 
+def delete_video(video_id):
+    """Hapus video PERMANEN (DELETE /videos, balas 204 No Content kalau
+    sukses -- beda dari _api() yg selalu json.loads(resp.read()), jadi tak
+    reuse _api() di sini). Dipakai utk bersihkan video salah (bukan cuma
+    privacy=private spt set_privacy -- itu reversibel, ini TIDAK)."""
+    access_token = _fresh_access_token()
+    req = urllib.request.Request(
+        f"https://www.googleapis.com/youtube/v3/videos?id={video_id}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return {"ok": True, "status": resp.status}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "error": {"status": e.code, "body": e.read().decode()}}
+
+
 def update_branding(description=None, banner_path=None, keywords=None, country=None):
     """Terapkan perubahan nyata ke YouTube. Title TIDAK PERNAH dikirim (lihat
     docstring modul -- itu pembatasan permanen Google, bukan pilihan desain).
