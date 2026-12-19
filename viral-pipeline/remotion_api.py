@@ -772,6 +772,60 @@ def _delete_rn7_file(path):
         log(f"exception hapus RN7 versi lama (bukan fatal): {e!r}"[:300])
 
 
+HF_ARCHIVE_LANE = "clawapp193"  # (2026-12-19, permintaan user "karena kestabilan")
+HF_ARCHIVE_REPO = "clawapp/remotion-render-archive"
+HF_ARCHIVE_TOKEN_FILE = os.path.expanduser("~/.config/huggingface/clawapp_full-access-key.txt")
+HF_ARCHIVE_VENV_PY = os.path.expanduser("~/akses-vps/backup/.venv-hf/bin/python3")
+HF_ARCHIVE_UPLOAD_SCRIPT = """
+import sys
+from huggingface_hub import HfApi
+token_file, repo_id, local, relpath = sys.argv[1:5]
+api = HfApi(token=open(token_file).read().strip())
+api.create_repo(repo_id=repo_id, repo_type="dataset", private=True, exist_ok=True)
+res = api.upload_file(path_or_fileobj=local, path_in_repo=relpath, repo_id=repo_id,
+                       repo_type="dataset", commit_message=f"arsip render Remotion: {relpath}")
+print(f"OK commit={getattr(res, 'oid', res)}")
+"""
+
+
+def _archive_to_hf(nid, status, local_path, local_size, dest_filename):
+    """Arsip salinan hasil render lane clawapp193 ke dataset HF privat
+    (permintaan user 2026-12-19, "karena kestabilan" -- akun GitHub kedua
+    masih baru, backup independen dari RN7 kalau ada apa-apa). HANYA jalan
+    utk lane clawapp193 (bukan primary -- lane lama sudah bertahun-tahun
+    stabil, nol kebutuhan serupa). Fail-open MURNI (exception apa pun
+    ditangkap+dilog ke status.json field 'hf_archive', job TETAP 'done'
+    apa pun hasilnya) -- filosofi SAMA PERSIS _apply_sfx(). Dipanggil
+    SEBELUM mp4 lokal dihapus _push_to_rn7, BUKAN pull ulang dari RN7.
+
+    Venv Python TERPISAH (~/akses-vps/backup/.venv-hf/) dipakai krn
+    huggingface_hub TAK diinstal di python3 sistem yg jalankan service ini
+    -- pola SAMA PERSIS backup/rn7-vn-video-hf-backup.sh."""
+    if status.get("lane") != HF_ARCHIVE_LANE:
+        return
+    jid = f"job-{nid}"
+    if not os.path.isfile(HF_ARCHIVE_TOKEN_FILE) or not os.path.isfile(HF_ARCHIVE_VENV_PY):
+        log(f"[{jid}] arsip HF dilewati (token/venv tak ada): {HF_ARCHIVE_TOKEN_FILE} / {HF_ARCHIVE_VENV_PY}")
+        status["hf_archive"] = {"ok": False, "error": "token/venv HF tak ditemukan di hub"}
+        return
+    path_in_repo = f"{jid}/{dest_filename}"
+    timeout = max(300, int(local_size / (256 * 1024)))  # asumsi throughput minimum sama spt adb push
+    try:
+        r = subprocess.run([HF_ARCHIVE_VENV_PY, "-c", HF_ARCHIVE_UPLOAD_SCRIPT,
+                            HF_ARCHIVE_TOKEN_FILE, HF_ARCHIVE_REPO, local_path, path_in_repo],
+                           capture_output=True, text=True, timeout=timeout)
+        if r.returncode == 0:
+            status["hf_archive"] = {"repo": HF_ARCHIVE_REPO, "path": path_in_repo, "ok": True}
+            log(f"[{jid}] arsip HF OK: {HF_ARCHIVE_REPO}/{path_in_repo}")
+        else:
+            err = (r.stderr or r.stdout or "").strip()[:300]
+            status["hf_archive"] = {"repo": HF_ARCHIVE_REPO, "path": path_in_repo, "ok": False, "error": err}
+            log(f"[{jid}] arsip HF GAGAL (rc={r.returncode}, bukan fatal): {err}")
+    except Exception as e:
+        status["hf_archive"] = {"repo": HF_ARCHIVE_REPO, "path": path_in_repo, "ok": False, "error": repr(e)[:300]}
+        log(f"[{jid}] arsip HF exception (bukan fatal): {e!r}"[:300])
+
+
 def _push_to_rn7(nid, status):
     """Tahap 4 -- dipisah dari _run_render supaya bisa dipanggil ulang sendiri
     oleh /retry tanpa render ulang (mp4 lokal sudah ada)."""
@@ -817,6 +871,8 @@ def _push_to_rn7(nid, status):
         _write_status(nid, status)
         log(f"[{jid}] ERROR verifikasi ukuran: remote={remote_size} lokal={local_size}")
         return
+
+    _archive_to_hf(nid, status, local_path, local_size, dest_filename)
 
     try:
         os.remove(local_path)

@@ -191,6 +191,11 @@
     if (st.lane) label += " [lane: " + st.lane + "]";
     var text = label + "\n" + (st.message || "");
     if (st.run_url) text += "\n" + st.run_url;
+    if (st.hf_archive) {
+      text += st.hf_archive.ok
+        ? "\nArsip HF: " + st.hf_archive.repo + "/" + st.hf_archive.path
+        : "\nArsip HF GAGAL (video tetap aman di RN7): " + (st.hf_archive.error || "tak diketahui");
+    }
     var cls = "info";
     if (st.state === "done") cls = "ok";
     else if (st.state === "error") cls = "err";
