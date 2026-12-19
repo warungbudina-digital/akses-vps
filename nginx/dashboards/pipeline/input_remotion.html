@@ -13,10 +13,12 @@
   h1 { font-size:18px; margin:0 0 4px; }
   p.sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
   label { display:block; font-size:13px; color:var(--muted); margin:16px 0 6px; }
-  input[type=text], input[type=password], textarea {
+  input[type=text], input[type=password], textarea, select {
     width:100%; padding:10px 12px; background:var(--card); border:1px solid var(--border);
     border-radius:8px; color:var(--text); font-size:15px; font-family:inherit;
   }
+  select:disabled { opacity:.6; }
+  .lane-hint { font-size:12px; color:var(--muted); margin-top:6px; }
   textarea { resize:vertical; min-height:60px; }
   textarea#propsJson, textarea#scenespecJson { min-height:280px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
   textarea#scenespecJson { min-height:140px; }
@@ -43,6 +45,12 @@
     <label for="jobId">Job ID</label>
     <input type="text" id="jobId" placeholder="35 (atau job-35)" autocomplete="off" required>
 
+    <label for="laneSelect">Lane render</label>
+    <select id="laneSelect">
+      <option value="">Otomatis (lane bebas pertama)</option>
+    </select>
+    <div class="lane-hint" id="laneHint"></div>
+
     <label for="propsJson">Isi file remotion-props.json</label>
     <textarea id="propsJson" placeholder='{"fps":30,"width":720,"height":1280,"total_frames":1758,"captions":[...],"phases":[...]}' required></textarea>
 
@@ -68,8 +76,11 @@
 (function () {
   var TOKEN_KEY = "viral_dashboard_token";
   var LAST_JOB_KEY = "viral_remotion_last_job";
+  var LANE_KEY = "viral_remotion_last_lane";
   var tokenEl = document.getElementById("token");
   var jobIdEl = document.getElementById("jobId");
+  var laneEl = document.getElementById("laneSelect");
+  var laneHint = document.getElementById("laneHint");
   var propsEl = document.getElementById("propsJson");
   var scenespecEl = document.getElementById("scenespecJson");
   var btn = document.getElementById("btn");
@@ -77,6 +88,47 @@
   var narrationBtn = document.getElementById("narrationBtn");
   var msg = document.getElementById("msg");
   var pollTimer = null;
+
+  // (2026-12-19) Lane diambil LIVE dari /api/remotion/lanes (nol auth,
+  // sejajar /health) -- bukan hardcode "clawapp193" di HTML, biar lane
+  // baru/dicabut di backend otomatis nongol/hilang di sini tanpa edit file
+  // ini. Refresh tiap kali dropdown dibuka (bukan sekali di page-load saja)
+  // biar status "sedang dipakai job-X" tetap akurat.
+  var lastLanes = {};
+  function loadLanes() {
+    fetch("/api/remotion/lanes").then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || !res.lanes) return;
+        lastLanes = res.lanes;
+        var prevValue = laneEl.value;
+        laneEl.innerHTML = '<option value="">Otomatis (lane bebas pertama)</option>';
+        Object.keys(res.lanes).forEach(function (name) {
+          var info = res.lanes[name];
+          var opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name + " (" + info.repo + ")" + (info.busy_job ? " — sibuk job-" + info.busy_job : "");
+          laneEl.appendChild(opt);
+        });
+        if (prevValue && res.lanes[prevValue]) laneEl.value = prevValue;
+        updateLaneHint();
+      }).catch(function () { /* diam -- picker tetap fallback "Otomatis" */ });
+  }
+  function updateLaneHint() {
+    var info = lastLanes[laneEl.value];
+    laneHint.textContent = info && info.busy_job
+      ? "⚠ lane ini sedang dipakai job-" + info.busy_job + " — render akan ditolak kalau masih berjalan."
+      : "";
+  }
+  laneEl.addEventListener("change", function () {
+    try { localStorage.setItem(LANE_KEY, laneEl.value); } catch (e) {}
+    updateLaneHint();
+  });
+  laneEl.addEventListener("focus", loadLanes);
+  loadLanes();
+  try {
+    var lastLane = localStorage.getItem(LANE_KEY);
+    if (lastLane) laneEl.value = lastLane;
+  } catch (e) {}
 
   try { tokenEl.value = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
   try {
@@ -136,6 +188,7 @@
 
   function renderStatus(st) {
     var label = STAGE_LABEL[st.state] || st.state;
+    if (st.lane) label += " [lane: " + st.lane + "]";
     var text = label + "\n" + (st.message || "");
     if (st.run_url) text += "\n" + st.run_url;
     var cls = "info";
@@ -162,6 +215,7 @@
       pollTimer = null;
       btn.disabled = false;
       btn.textContent = "Render & kirim ke RN7";
+      loadLanes(); // lane baru lepas (atau gagal claim) -- refresh indikator "sibuk"
     }
   }
 
@@ -172,8 +226,21 @@
       .then(function (res) {
         if (res.status === 200 && res.body.ok) {
           renderStatus(res.body.status);
+        } else if (res.status === 404) {
+          // (2026-12-19) Dulu diam total di sini -- job yg dicek sebelum
+          // dibuat (atau salah ID) bikin layar macet tanpa pesan apa pun,
+          // persis insiden job-30 18/12 (polling 404 2 menit nonstop, user
+          // tak tahu kenapa).
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          btn.disabled = false; btn.textContent = "Render & kirim ke RN7";
+          showMsg("Job \"" + jobId + "\" tak ditemukan di server (ID salah, atau job belum dibuat).", "err");
+        } else {
+          showMsg("Gagal ambil status job (HTTP " + res.status + "): " +
+            ((res.body && res.body.error) || "tak diketahui") + " — tetap mencoba…", "warn");
         }
-      }).catch(function () {});
+      }).catch(function (e) {
+        showMsg("Gagal konek ke server saat cek status: " + e + " — tetap mencoba…", "warn");
+      });
   }
 
   function startPoll(jobId, token) {
@@ -215,6 +282,7 @@
 
     var payload = { props_json: propsRaw };
     if (scenespecRaw) payload.scenespec_json = scenespecRaw;
+    if (laneEl.value) payload.lane = laneEl.value;
 
     btn.disabled = true; btn.textContent = "Mengirim...";
     fetch("/api/remotion/jobs/" + encodeURIComponent(jobId) + "/render", {
@@ -224,11 +292,16 @@
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
         if (res.status === 202 && res.body.ok) {
-          showMsg("Diterima, mulai render...", "info");
+          var laneMsg = res.body.lane ? " (lane: " + res.body.lane + ")" : "";
+          showMsg("Diterima, mulai render..." + laneMsg, "info");
           startPoll(jobId, token);
+          loadLanes();
         } else {
           btn.disabled = false; btn.textContent = "Render & kirim ke RN7";
-          if (res.status === 401) {
+          if (res.status === 409) {
+            showMsg((res.body && res.body.error) || "Lane sedang sibuk.", "warn");
+            loadLanes();
+          } else if (res.status === 401) {
             showMsg("Token salah/belum diisi.", "err");
           } else {
             showMsg((res.body && res.body.error) || "Gagal (tak diketahui).", "err");

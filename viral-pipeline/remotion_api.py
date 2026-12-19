@@ -14,9 +14,14 @@ rasional lengkap tiap keputusan desain di bawah.
 Pola arsitektur SAMA PERSIS manual_fetch_api.py: ThreadingHTTPServer, Bearer
 token dari ~/.config/viral-dashboard/credentials.env (SAMA token, localStorage
 key sama di frontend), bind 172.19.0.1:<PORT> (gateway docker -- nginx jalan
-di container, bukan host), POST trigger threading.Thread background + _busy
-lock (1 render sekaligus), status ditulis file JSON di-poll via GET,
-_recover_interrupted() saat startup.
+di container, bukan host), POST trigger threading.Thread background, status
+ditulis file JSON di-poll via GET, _recover_interrupted() saat startup.
+
+(2026-12-19) 2 lane render independen (akun GitHub kedua clawapp193, lihat
+_load_lanes()) -- tiap lane genggam 1 job end-to-end (dispatch..push RN7),
+jadi 2 job bisa render BERSAMAAN (beda akun = beda GHA concurrency group).
+Operasi hub-saja yg jalan setelah job lepas lane (apply-narration, retry
+push-only) diserialkan terpisah lewat _hub_only_busy (hub RAM terbatas).
 
 Kenapa gzip+base64 utk props (bukan JSON mentah) sbg workflow_dispatch input:
 batas ukuran payload workflow_dispatch (~65535 karakter, dilaporkan komunitas,
@@ -49,7 +54,6 @@ import sfx_fetch  # (v4) klien Freesound + cache lokal -- lihat plan "v4"
 
 REPRO_DIR = os.path.expanduser("~/viral-pipeline/reproductions")  # symlink sama persis manual_fetch_api.py
 GH_BIN = os.path.expanduser("~/bin/gh")  # path absolut -- PATH systemd mungkin tak include ~/bin
-GH_REPO = "warungbudina-digital/remotion-gha-test"
 GH_REF = "main"
 WORKFLOW_FILE = "render-repro.yml"
 ARTIFACT_NAME = "repro-video"
@@ -76,13 +80,87 @@ ACTIVE_STATES = {"dispatching", "rendering", "downloading_artifact", "muxing_aud
 
 SFX_CACHE_N = 2  # kandidat per kategori yg dipertahankan di cache utk auto-mux (just-in-time)
 
-_lock = threading.Lock()
-_busy = {"job_id": None}
 JOB_ID_RE = re.compile(r"^(?:job-)?([A-Za-z0-9_-]{1,40})$")
 
 
 def log(*a):
     print("[remotion_api]", *a, file=sys.stderr, flush=True)
+
+
+def _load_lanes():
+    """2 lane render independen (2026-12-19) -- akun GitHub kedua (clawapp193)
+    ditambah supaya job-N lain tak perlu antre satu akun, DAN ke depan dipakai
+    utk model template render yg berbeda/lebih eksperimental (rencana user,
+    lihat project memory remotion_studio_render_pipeline). Lane "primary"
+    pakai auth `gh` CLI yg SUDAH login (warungbudina-digital) -- token=None
+    artinya _gh() tak override env GH_TOKEN, jalur lama (teruji bertahun-
+    tahun) nol berubah. Lane kedua OPSIONAL: kalau file kredensial tak
+    ada/rusak, sistem tetap jalan 1-lane (nol downtime kalau token nanti
+    dicabut/diganti)."""
+    lanes = {"primary": {"repo": "warungbudina-digital/remotion-gha-test", "token": None}}
+    cred_path = os.path.expanduser("~/.config/github-clawapp193/credentials.env")
+    try:
+        env = {}
+        with open(cred_path) as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip()
+        if env.get("GH_TOKEN") and env.get("GH_REPO"):
+            lanes["clawapp193"] = {"repo": env["GH_REPO"], "token": env["GH_TOKEN"]}
+        else:
+            log(f"lane clawapp193 tak dimuat: {cred_path} ada tapi GH_TOKEN/GH_REPO kosong")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"lane clawapp193 tak dimuat (bukan fatal, 1-lane mode): {e!r}"[:300])
+    return lanes
+
+
+LANES = _load_lanes()
+
+# _lane_busy: tahap DISPATCH..PUSH digenggam PENUH end-to-end oleh satu job
+# per lane (satu lane = satu akun GitHub, tiap akun py GHA concurrency group
+# `render-repro` sendiri di render-repro.yml -- 2 lane = 2 render paralel
+# nyata). _hub_only_busy: operasi hub-SAJA yg jalan SETELAH job lepas lane
+# (apply-narration, retry push-only) -- diserialkan TERPISAH dari lane, krn
+# hub cuma ~135MB RAM bebas (diukur 2026-12-19) & operasi ini (ffmpeg mux
+# audio -c:v copy, adb push) tetap pakai CPU/network hub walau videonya
+# sendiri dirender di runner GitHub, bukan di sini.
+_lock = threading.Lock()
+_lane_busy = {name: None for name in LANES}
+_hub_only_busy = {"job_id": None}
+
+
+def _claim_lane(nid, preferred=None):
+    """Klaim 1 lane utk job `nid`, atomic (pick+set 1x lock). `preferred`
+    opsional (dari field 'lane' di request) -- kalau diisi tapi lane itu
+    sedang dipakai, GAGAL (bukan fallback diam ke lane lain -- user yg minta
+    lane spesifik harus tahu kalau itu masih sibuk). Return (lane_name, None)
+    kalau sukses, atau (None, pesan_error)."""
+    with _lock:
+        if preferred:
+            if preferred not in LANES:
+                return None, f"lane '{preferred}' tak dikenal (tersedia: {', '.join(LANES)})"
+            if _lane_busy.get(preferred) is not None:
+                return None, f"lane '{preferred}' sedang dipakai job-{_lane_busy[preferred]}"
+            _lane_busy[preferred] = nid
+            return preferred, None
+        for name in LANES:
+            if _lane_busy.get(name) is None:
+                _lane_busy[name] = nid
+                return name, None
+        busy_desc = ", ".join(f"{k}=job-{v}" for k, v in _lane_busy.items())
+        return None, f"semua lane sedang render ({busy_desc})"
+
+
+def _release_lane(lane):
+    if not lane:
+        return
+    with _lock:
+        if _lane_busy.get(lane) is not None:
+            _lane_busy[lane] = None
 
 
 def load_token():
@@ -168,11 +246,22 @@ def _write_status(nid, status):
     json.dump(status, open(_status_path(nid), "w"), ensure_ascii=False, indent=2)
 
 
-def _gh(args, timeout=30):
+def _gh(args, timeout=30, lane="primary"):
     """TAK PERNAH raise -- pola sh_safe()/adb() di orchestrator.py/push_raw_footage.py,
-    stderr/stdout gabung demi pesan error asli apa pun bentuknya."""
+    stderr/stdout gabung demi pesan error asli apa pun bentuknya.
+
+    `lane` pilih token lewat env var GH_TOKEN PER-PANGGILAN (BUKAN `gh auth
+    switch` -- itu state GLOBAL di ~/.config/gh/hosts.yml, 2 lane dispatch
+    bersamaan akan saling tabrak kalau pakai switch). Lane "primary" (token
+    None) = pakai auth `gh` CLI yg sudah login, nol env override, SAMA PERSIS
+    perilaku lama."""
+    env = None
+    tok = (LANES.get(lane) or {}).get("token")
+    if tok:
+        env = dict(os.environ)
+        env["GH_TOKEN"] = tok
     try:
-        r = subprocess.run([GH_BIN] + args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([GH_BIN] + args, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except subprocess.TimeoutExpired:
         return 1, "", f"timeout {timeout}s"
@@ -180,9 +269,12 @@ def _gh(args, timeout=30):
         return 1, "", repr(e)[:300]
 
 
-def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
+def _run_render(nid, lane, props_text, encoded_b64, props_meta, scenespec_b64=None):
     jid = f"job-{nid}"
+    repo = LANES[lane]["repo"]
     status = _read_json(_status_path(nid)) or {}
+    status["lane"] = lane
+    status["gh_repo"] = repo
     nonce = uuid.uuid4().hex[:8]
 
     def fail(stage, message):
@@ -193,19 +285,19 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
     try:
         # ---- Tahap 1: dispatching ----
         status.update(state="dispatching", error_stage=None,
-                       message="Mengirim ke GitHub Actions...", nonce=nonce)
+                       message=f"Mengirim ke GitHub Actions (lane {lane})...", nonce=nonce)
         _write_status(nid, status)
 
         dispatch_before = time.time()
         gh_args = ["workflow", "run", WORKFLOW_FILE,
-                   "--repo", GH_REPO, "--ref", GH_REF,
+                   "--repo", repo, "--ref", GH_REF,
                    "-f", f"job_id={jid}", "-f", f"nonce={nonce}",
                    "-f", f"props_gz_b64={encoded_b64}"]
         if scenespec_b64:
             # Scene-spec OPSIONAL (lihat src/explainer/SCENESPEC.md) -- kalau
             # kosong, render-repro.yml fallback ke ReproFromIR spt biasa.
             gh_args += ["-f", f"scenespec_gz_b64={scenespec_b64}"]
-        rc, out, err = _gh(gh_args, timeout=30)
+        rc, out, err = _gh(gh_args, timeout=30, lane=lane)
         if rc != 0:
             fail("dispatching", f"gh workflow run gagal (rc={rc}): {(err or out).strip()[:500]}")
             return
@@ -213,10 +305,10 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
         run_id = None
         deadline = dispatch_before + DISPATCH_FIND_TIMEOUT_SEC
         while time.time() < deadline and run_id is None:
-            rc2, out2, err2 = _gh(["run", "list", "--repo", GH_REPO,
+            rc2, out2, err2 = _gh(["run", "list", "--repo", repo,
                                     "--workflow", WORKFLOW_FILE, "-e", "workflow_dispatch",
                                     "--json", "databaseId,status,conclusion,createdAt,displayTitle",
-                                    "--limit", "10"], timeout=30)
+                                    "--limit", "10"], timeout=30, lane=lane)
             if rc2 == 0:
                 try:
                     runs = json.loads(out2 or "[]")
@@ -231,11 +323,11 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
         if run_id is None:
             fail("dispatching",
                  f"dispatch terkirim tapi run tak muncul dlm {DISPATCH_FIND_TIMEOUT_SEC}s -- "
-                 f"cek manual https://github.com/{GH_REPO}/actions")
+                 f"cek manual https://github.com/{repo}/actions")
             return
 
-        run_url = f"https://github.com/{GH_REPO}/actions/runs/{run_id}"
-        log(f"[{jid}] run ditemukan: {run_url}")
+        run_url = f"https://github.com/{repo}/actions/runs/{run_id}"
+        log(f"[{jid}] run ditemukan ({lane}): {run_url}")
 
         # ---- Tahap 2: rendering ----
         status.update(state="rendering", run_id=run_id, run_url=run_url,
@@ -246,8 +338,8 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
         deadline2 = t0 + RENDER_POLL_TIMEOUT_SEC
         info = None
         while time.time() < deadline2:
-            rc3, out3, err3 = _gh(["run", "view", str(run_id), "--repo", GH_REPO,
-                                    "--json", "status,conclusion"], timeout=30)
+            rc3, out3, err3 = _gh(["run", "view", str(run_id), "--repo", repo,
+                                    "--json", "status,conclusion"], timeout=30, lane=lane)
             if rc3 == 0:
                 try:
                     info = json.loads(out3)
@@ -264,7 +356,7 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
             return
 
         if not info or info.get("conclusion") != "success":
-            rc4, out4, err4 = _gh(["run", "view", str(run_id), "--repo", GH_REPO, "--log-failed"], timeout=60)
+            rc4, out4, err4 = _gh(["run", "view", str(run_id), "--repo", repo, "--log-failed"], timeout=60, lane=lane)
             tail = (out4 or err4 or "").strip()[-3000:]
             fail("rendering", f"render GHA gagal (conclusion={info.get('conclusion') if info else '?'}): {tail}")
             return
@@ -273,7 +365,7 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
         status.update(state="downloading_artifact", message="Render selesai, mengunduh video...")
         _write_status(nid, status)
 
-        rc5, out5, err5 = _gh(["api", f"repos/{GH_REPO}/actions/runs/{run_id}/artifacts"], timeout=30)
+        rc5, out5, err5 = _gh(["api", f"repos/{repo}/actions/runs/{run_id}/artifacts"], timeout=30, lane=lane)
         if rc5 != 0:
             fail("downloading_artifact", f"gagal ambil daftar artifact (rc={rc5}): {(err5 or out5).strip()[:500]}")
             return
@@ -295,8 +387,8 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
             return
 
         dl_timeout = max(300, int(art.get("size_in_bytes", 0) / 1024 / 1024 * 3))
-        rc6, out6, err6 = _gh(["run", "download", str(run_id), "--repo", GH_REPO,
-                                "--name", ARTIFACT_NAME, "-D", _job_dir(nid)], timeout=dl_timeout)
+        rc6, out6, err6 = _gh(["run", "download", str(run_id), "--repo", repo,
+                                "--name", ARTIFACT_NAME, "-D", _job_dir(nid)], timeout=dl_timeout, lane=lane)
         downloaded = os.path.join(_job_dir(nid), "repro.mp4")
         if rc6 != 0 or not os.path.isfile(downloaded) or os.path.getsize(downloaded) == 0:
             fail("downloading_artifact", f"gh run download gagal/kosong (rc={rc6}): {(err6 or out6).strip()[:500]}")
@@ -315,8 +407,7 @@ def _run_render(nid, props_text, encoded_b64, props_meta, scenespec_b64=None):
     except Exception as e:
         fail("unknown", f"exception tak terduga: {e!r}"[:500])
     finally:
-        with _lock:
-            _busy["job_id"] = None
+        _release_lane(lane)
 
 
 def _apply_sfx(nid, status):
@@ -747,19 +838,21 @@ def _retry(nid):
     state = status.get("state")
     has_local_mp4 = bool(status.get("local_mp4_path")) and os.path.isfile(status.get("local_mp4_path") or "")
 
-    with _lock:
-        if _busy["job_id"] is not None:
-            return 409, {"ok": False, "error": f"job-{_busy['job_id']} sedang render, tunggu selesai."}
-        _busy["job_id"] = nid
-
     if has_local_mp4:
-        # paused_rn7_offline ATAU error di tahap pushing_rn7 -- ulang cuma Tahap 4.
+        # paused_rn7_offline ATAU error di tahap pushing_rn7 -- ulang cuma Tahap
+        # 4. Job ini SUDAH lepas lane (render selesai) -- diserialkan via
+        # _hub_only_busy (operasi hub-saja), BUKAN lane.
+        with _lock:
+            if _hub_only_busy["job_id"] is not None:
+                return 409, {"ok": False, "error": f"job-{_hub_only_busy['job_id']} sedang proses hub, tunggu selesai."}
+            _hub_only_busy["job_id"] = nid
+
         def _retry_push():
             try:
                 _push_to_rn7(nid, status)
             finally:
                 with _lock:
-                    _busy["job_id"] = None
+                    _hub_only_busy["job_id"] = None
         t = threading.Thread(target=_retry_push, daemon=True)
         t.start()
         return 202, {"ok": True, "message": "Mengulang pengiriman ke RN7 (tanpa render ulang)."}
@@ -771,25 +864,37 @@ def _retry(nid):
     if can_resume_run:
         # service restart ATAU timeout transient saat unduh artifact (run GHA sudah
         # sukses) -- resume dari polling run (JANGAN dispatch baru, hemat CI run).
+        # Resume masih perlu token akun YG SAMA dgn dispatch asli -> klaim ulang
+        # lane yg sama (status['lane'], fallback 'primary' utk job lama sblm
+        # fitur 2-lane ini ada).
+        lane_pref = status.get("lane") or "primary"
+        lane, lane_err = _claim_lane(nid, preferred=lane_pref)
+        if lane_err:
+            return 409, {"ok": False, "error": lane_err}
+
         def _resume():
             try:
                 _resume_from_run(nid, status)
             finally:
-                with _lock:
-                    _busy["job_id"] = None
+                _release_lane(lane)
         t = threading.Thread(target=_resume, daemon=True)
         t.start()
         return 202, {"ok": True, "message": "Melanjutkan dari run GitHub Actions sebelumnya (tanpa render ulang)."}
 
-    with _lock:
-        _busy["job_id"] = None
     return 409, {"ok": False, "error": "Gagal sebelum file video siap -- tak ada yang bisa di-retry, submit render baru."}
 
 
 def _resume_from_run(nid, status):
     jid = f"job-{nid}"
+    # Job lama (sebelum fitur 2-lane ini) tak punya 'lane'/'gh_repo' di status
+    # -- default 'primary' PERSIS cocok, krn itu satu-satunya lane yg ada saat
+    # job itu dibuat.
+    lane = status.get("lane") or "primary"
+    repo = status.get("gh_repo") or (LANES.get(lane) or LANES["primary"])["repo"]
+    status["lane"] = lane
+    status["gh_repo"] = repo
     run_id = status["run_id"]
-    run_url = status.get("run_url", f"https://github.com/{GH_REPO}/actions/runs/{run_id}")
+    run_url = status.get("run_url", f"https://github.com/{repo}/actions/runs/{run_id}")
     status.update(state="rendering", message=f"Melanjutkan pemantauan run {run_url}...")
     _write_status(nid, status)
 
@@ -801,8 +906,8 @@ def _resume_from_run(nid, status):
     deadline = time.time() + RENDER_POLL_TIMEOUT_SEC
     info = None
     while time.time() < deadline:
-        rc, out, err = _gh(["run", "view", str(run_id), "--repo", GH_REPO,
-                             "--json", "status,conclusion"], timeout=30)
+        rc, out, err = _gh(["run", "view", str(run_id), "--repo", repo,
+                             "--json", "status,conclusion"], timeout=30, lane=lane)
         if rc == 0:
             try:
                 info = json.loads(out)
@@ -821,7 +926,7 @@ def _resume_from_run(nid, status):
 
     status.update(state="downloading_artifact", message="Render selesai, mengunduh video...")
     _write_status(nid, status)
-    rc5, out5, err5 = _gh(["api", f"repos/{GH_REPO}/actions/runs/{run_id}/artifacts"], timeout=30)
+    rc5, out5, err5 = _gh(["api", f"repos/{repo}/actions/runs/{run_id}/artifacts"], timeout=30, lane=lane)
     try:
         arts = json.loads(out5).get("artifacts", []) if rc5 == 0 else []
     except json.JSONDecodeError:
@@ -831,8 +936,8 @@ def _resume_from_run(nid, status):
         fail("downloading_artifact", f"artifact '{ARTIFACT_NAME}' tak ditemukan di run {run_id}")
         return
     dl_timeout = max(300, int(art.get("size_in_bytes", 0) / 1024 / 1024 * 3))
-    rc6, out6, err6 = _gh(["run", "download", str(run_id), "--repo", GH_REPO,
-                            "--name", ARTIFACT_NAME, "-D", _job_dir(nid)], timeout=dl_timeout)
+    rc6, out6, err6 = _gh(["run", "download", str(run_id), "--repo", repo,
+                            "--name", ARTIFACT_NAME, "-D", _job_dir(nid)], timeout=dl_timeout, lane=lane)
     downloaded = os.path.join(_job_dir(nid), "repro.mp4")
     if rc6 != 0 or not os.path.isfile(downloaded) or os.path.getsize(downloaded) == 0:
         fail("downloading_artifact", f"gh run download gagal/kosong (rc={rc6}): {(err6 or out6).strip()[:500]}")
@@ -887,6 +992,32 @@ def _validate_scenespec(obj, total_frames=None):
             return f"scenes[{i}].template harus string, dapat: {type(s['template']).__name__}"
         if not isinstance(s["params"], dict):
             return f"scenes[{i}].params harus object, dapat: {type(s['params']).__name__}"
+    # (2026-12-19, permintaan user, insiden job-26) scenes WAJIB menutup PERSIS
+    # 0..total_frames, nol gap/overlap -- sebelum gate ini, scenespec yg scene-nya
+    # cuma menutup SEBAGIAN total_frames (mis. dibangun thd total_frames LAMA
+    # sebelum narration_realign mengubahnya) lolos tanpa ditolak, baru ketahuan
+    # SETELAH render selesai+dipush ke RN7 (caption/narasi vs visual scene jadi
+    # tak sejalan, job-26 19/12). Dicek di sini, BUKAN cuma per-entri spt broll
+    # di bawah, krn yg salah di job-26 itu TOTAL cakupannya, bukan 1 entri lepas
+    # batas. Urutkan dulu by from_frame -- urutan array JSON tak dijamin
+    # kronologis.
+    if total_frames is not None and obj["scenes"]:
+        ordered = sorted(obj["scenes"], key=lambda s: s["from_frame"])
+        prev_end = 0
+        for i, s in enumerate(ordered):
+            start, dur = s["from_frame"], s["duration_frames"]
+            if start != prev_end:
+                return (f"scenes tak menutup rentang penuh tanpa gap/overlap: scene urutan "
+                         f"ke-{i} (by from_frame) mulai di frame {start}, tapi scene sebelumnya "
+                         f"berakhir di frame {prev_end} (selisih {start - prev_end} frame) -- "
+                         "cek lagi posisi from_frame/duration_frames tiap scene.")
+            prev_end = start + dur
+        if prev_end != total_frames:
+            return (f"total frame SELURUH scenes ({prev_end}) tak sama dengan total_frames "
+                     f"video ({total_frames}) -- selisih {total_frames - prev_end} frame. "
+                     "Scenespec harus menutup PERSIS 0..total_frames (kalau job ini baru "
+                     "di-narration_realign, total_frames di sini WAJIB angka yg BARU, bukan "
+                     "yg lama sebelum realign).")
     # chapters OPSIONAL (lihat src/explainer/SCENESPEC.md, ChapterBar) --
     # validasi longgar HANYA kalau field-nya memang diisi.
     if "chapters" in obj:
@@ -973,6 +1104,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/api/remotion/health":
             self._send(200, {"ok": True}); return
+        if path == "/api/remotion/lanes":
+            # Nol auth (sejajar /health) -- cuma nama lane+repo+busy job_id,
+            # dipakai dashboard isi picker lane TANPA hardcode nama lane di
+            # HTML (lane baru/berubah di LANES otomatis muncul).
+            with _lock:
+                lanes = {name: {"repo": cfg["repo"], "busy_job": _lane_busy.get(name)}
+                         for name, cfg in LANES.items()}
+            self._send(200, {"ok": True, "lanes": lanes}); return
         if not self._auth_ok():
             self._send(401, {"ok": False, "error": "unauthorized"}); return
         m = re.match(r"^/api/remotion/jobs/([^/]+)/status$", path)
@@ -1014,9 +1153,9 @@ class Handler(BaseHTTPRequestHandler):
             if precheck_err:
                 self._send(400, {"ok": False, "error": precheck_err}); return
             with _lock:
-                if _busy["job_id"] is not None:
-                    self._send(409, {"ok": False, "error": f"job-{_busy['job_id']} sedang proses, tunggu selesai."}); return
-                _busy["job_id"] = nid
+                if _hub_only_busy["job_id"] is not None:
+                    self._send(409, {"ok": False, "error": f"job-{_hub_only_busy['job_id']} sedang proses hub, tunggu selesai."}); return
+                _hub_only_busy["job_id"] = nid
 
             # State ditulis SEBELUM thread mulai (bukan di dalam _apply_narration
             # stlh pull RN7 selesai) -- dulu poll dashboard pertama stlh klik
@@ -1047,7 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
                     log(f"[job-{nid}] ERROR @ muxing_narration (exception): {e!r}"[:500])
                 finally:
                     with _lock:
-                        _busy["job_id"] = None
+                        _hub_only_busy["job_id"] = None
             t = threading.Thread(target=_run_narration, daemon=True)
             t.start()
             self._send(202, {"ok": True, "message": "Memulai mux narasi (background)..."}); return
@@ -1133,15 +1272,16 @@ class Handler(BaseHTTPRequestHandler):
                        f"(batas workflow_dispatch GitHub ~65535 total). Kurangi jumlah caption/scene/potong durasi."})
             return
 
-        with _lock:
-            if _busy["job_id"] is not None:
-                self._send(409, {"ok": False, "error": f"job-{_busy['job_id']} sedang render, tunggu selesai."}); return
-            _busy["job_id"] = nid
+        requested_lane = data.get("lane")
+        if requested_lane is not None and not isinstance(requested_lane, str):
+            self._send(400, {"ok": False, "error": "field 'lane' harus string"}); return
+        lane, lane_err = _claim_lane(nid, preferred=requested_lane or None)
+        if lane_err:
+            self._send(409, {"ok": False, "error": lane_err}); return
 
         avail = _disk_avail_mb()
         if avail < DISK_FLOOR_MB:
-            with _lock:
-                _busy["job_id"] = None
+            _release_lane(lane)
             self._send(507, {"ok": False, "error": f"disk hub tersisa {avail}MB, di bawah floor {DISK_FLOOR_MB}MB"}); return
 
         os.makedirs(_job_dir(nid), exist_ok=True)
@@ -1163,12 +1303,13 @@ class Handler(BaseHTTPRequestHandler):
         status = {"job_id": f"job-{nid}", "state": "dispatching", "error_stage": None,
                    "message": "Memulai...", "started_utc": _now(), "props_meta": props_meta,
                    "encoded_payload_chars": total_chars, "run_id": None, "run_url": None,
-                   "local_mp4_path": None, "local_size_bytes": None, "rn7_path": None}
+                   "local_mp4_path": None, "local_size_bytes": None, "rn7_path": None,
+                   "lane": lane, "gh_repo": LANES[lane]["repo"]}
         _write_status(nid, status)
 
-        t = threading.Thread(target=_run_render, args=(nid, compact, encoded_b64, props_meta, scenespec_b64), daemon=True)
+        t = threading.Thread(target=_run_render, args=(nid, lane, compact, encoded_b64, props_meta, scenespec_b64), daemon=True)
         t.start()
-        self._send(202, {"ok": True, "status_url": f"/api/remotion/jobs/{nid}/status"})
+        self._send(202, {"ok": True, "status_url": f"/api/remotion/jobs/{nid}/status", "lane": lane})
 
     def log_message(self, fmt, *args):
         pass  # pakai log() sendiri, jangan dobel access-log bawaan
