@@ -46,6 +46,28 @@ services:
       # Proxy residensial (DNS di-resolve sisi proxy krn socks5) + CDP lokal
       # untuk ekspor/impor sesi. WebRTC dipaksa lewat proxy agar IP asli tak bocor.
       - CHROME_CLI=--proxy-server=socks5://127.0.0.1:1080 --force-webrtc-ip-handling-policy=disable_non_proxied_udp --remote-debugging-port=9222 --lang=id-ID
+      # Selkies video tuning (2026-12-19, lihat project_61_gui_vault.md): default
+      # 60fps + bitrate tanpa batas eksplisit memicu retransmit storm TCP (iperf3
+      # terukur kolaps ke ~1.15Mbps + 90 retransmit/10dtk begitu disaturasi,
+      # padahal UDP di bitrate sama nyaris bersih) -> Selkies deteksi stall
+      # (no ACK 4dtk), disconnect paksa (code 1006), lalu congestion-control
+      # jatuhkan bitrate liar + buang frame ("pecah grafik"). Turunkan framerate
+      # (kurangi frekuensi burst) + batasi ceiling bitrate di bawah titik kolaps
+      # terukur, kasih margin aman.
+      - SELKIES_FRAMERATE=24,8-30
+      # (2026-12-19 lanjutan) ceiling 800 masih kena frame-drop saat scroll
+      # cepat (user konfirmasi "agak membaik" pasca fix resize-loop, tapi
+      # belum hilang) -> turunkan lagi ceiling 800->500, biar congestion-
+      # control jarang perlu jatuh drastis dari titik tinggi.
+      - SELKIES_VIDEO_BITRATE=350,80-500
+      # (2026-12-19 lanjutan) resolusi virtual kedapatan flapping 2172x1078 <->
+      # 2304x1078 berkali-kali saat user scroll cepat -- tiap flap = teardown+
+      # rebuild TOTAL pipeline capture/encoder (bukan cuma bitrate adjust), itu
+      # sendiri terlihat sbg "pecah". Kunci ke ukuran stabil terakhir supaya
+      # auto-resize-loop berhenti; kalau jendela browser user berubah ukuran
+      # nanti, tampilan letterbox/kepotong (trade-off, reversible).
+      - SELKIES_MANUAL_WIDTH=2304
+      - SELKIES_MANUAL_HEIGHT=1078
     volumes:
       - ./config:/config
     deploy:
