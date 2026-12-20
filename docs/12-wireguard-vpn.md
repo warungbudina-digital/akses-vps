@@ -486,3 +486,46 @@ yang bermasalah.
 **Langkah lanjut yang disarankan:** tes port HDMI laptop langsung ke
 monitor/TV yang diketahui berfungsi (tanpa lewat TBS) untuk isolasi apakah
 masalahnya di laptop atau di TBS — belum dilakukan, perlu di lokasi.
+
+### Peer baru `colab-voicebox` (10.66.66.8) + exception hub-mediated ke `.50` (2026-12-20)
+
+Audit Voicebox di Colab GPU ([docs/20](20-voicebox-colab-audit.md)) perlu jalur
+jaringan supaya `viral_analyzer` di `.50` bisa panggil backend Voicebox yang
+jalan di VM Colab (sesi efemeral, nol IP publik masuk). Peer baru terdaftar:
+
+- **Label:** `colab-voicebox`, **IP tunnel:** `10.66.66.8/32`, **hub-only**
+  (`AllowedIPs` sisi client cuma `10.66.66.1/32`, sama persis pola peer
+  Cloud Shell lain — TIDAK ada perubahan kebijakan hub-and-spoke).
+- **Client WG bukan kernel wg-quick** — Colab (container) nol
+  `CAP_NET_ADMIN`/`/dev/net/tun` (dikonfirmasi live: `ip link add ... type
+  wireguard` gagal). Dipakai **wireproxy** (userspace WG client,
+  `windtf/wireproxy` — fork aktif dari `octeep/wireproxy` yang sudah
+  redirect), expose `[TCPServerTunnel]` di `17493` → forward ke
+  `127.0.0.1:17493` (backend Voicebox tetap loopback-only, tak perlu
+  bind `0.0.0.0`).
+- **Private key** disimpan `wireguard/bootstraps/colab-voicebox-key.txt`
+  (root-only, pola sama persis bootstrap Cloud Shell), diinput user via
+  **Colab Secrets** (`WG_PRIVATE_KEY`, toggle akses notebook) — BUKAN
+  ditulis di notebook (notebook `voicebox` publik di GitHub).
+
+**`.50` tetap TIDAK reach peer lain secara langsung** (nol perubahan
+`AllowedIPs` sisi `.50` sendiri) — exception-nya **hub-mediated**, bukan
+peer-to-peer: service host-level `colab-voicebox-forward.service`
+(systemd, `socat TCP-LISTEN:17493,bind=10.66.66.1,fork,reuseaddr TCP:
+10.66.66.8:17493`) jalan di hub sendiri, dibatasi `ufw allow from
+10.66.66.50 to 10.66.66.1 port 17493 proto tcp`. Sengaja **bukan** location
+block di nginx `pipeline.obc-crypto.com` (vhost itu publik lewat
+Cloudflare — expose GPU gratis+API tanpa auth ke internet = salah).
+`socat` sempat crash-loop 442x krn salah syntax opsi `range=` (butuh
+`<addr>:<mask>`, bukan `<addr>/<bits>`, utk versi socat di host ini) —
+dibuang krn `ufw` saja sudah cukup sbg satu-satunya lapisan pembatas
+sumber, konsisten pola rule `28180`/`28543`/`9222` lain di `ufw status`.
+
+Jalur final: **`.50` → hub `10.66.66.1:17493` (socat) → tunnel WireGuard
+→ Colab `127.0.0.1:17493` (Voicebox)**. Diuji E2E nyata dari `.50`
+(bukan cuma `/health`): buat voice profile preset Kokoro → `/speak` →
+poll `/generate/{id}/status` (SSE) → unduh `/audio/{id}` → **236204 byte,
+WAV PCM 16-bit mono 24000Hz valid**. Catatan: backend Voicebox py validasi
+`Host` header (nolak `10.66.66.1:17493`, perlu `Host: 127.0.0.1:17493`) —
+bukan bug jaringan, klien pemanggil (mis. `viral_analyzer`) wajib set
+header itu eksplisit.
