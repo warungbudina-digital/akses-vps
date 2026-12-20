@@ -529,3 +529,36 @@ WAV PCM 16-bit mono 24000Hz valid**. Catatan: backend Voicebox py validasi
 `Host` header (nolak `10.66.66.1:17493`, perlu `Host: 127.0.0.1:17493`) —
 bukan bug jaringan, klien pemanggil (mis. `viral_analyzer`) wajib set
 header itu eksplisit.
+
+### Peer baru `colab-remotion-coder` (10.66.66.14) — Ollama `qwen2.5-coder:14b-instruct` (2026-12-20)
+
+Lanjutan eval model coding Remotion di Colab ([[project_remotion_coder_colab_eval]],
+pass rate 2/4 terverifikasi). Peer **BARU**, bukan reuse `colab-voicebox` — key
+WireGuard yang sama dipakai di 2 endpoint Colab berbeda akan bikin handshake
+flap, jadi tiap sesi Colab yang jalan bersamaan butuh identitas peer sendiri.
+
+- **Label:** `colab-remotion-coder`, **IP tunnel:** `10.66.66.14/32`, **hub-only**
+  (pola sama persis `colab-voicebox` — `AllowedIPs` sisi client cuma
+  `10.66.66.1/32`).
+- **Client WG = wireproxy** (userspace, sama alasan `colab-voicebox` — Colab nol
+  `CAP_NET_ADMIN`/TUN), binary `windtf/wireproxy v1.1.3` (`wireproxy_linux_amd64.tar.gz`),
+  expose `[TCPServerTunnel]` di `17494` → forward ke `127.0.0.1:11434` (Ollama
+  native, loopback-only di sisi Colab).
+- **Private key** dimasukkan via **Colab Secrets** (`WG_PRIVATE_KEY`) di notebook
+  `colab-experiments/remotion-coder/remotion_coder_service.ipynb` — TIDAK PERNAH
+  ditulis di notebook itu sendiri (repo `akses-vps` publik).
+- **Hub-side forwarder: `colab-remotion-coder-forward.service`** (systemd,
+  `socat TCP-LISTEN:17494,bind=127.0.0.1,fork,reuseaddr TCP:10.66.66.14:17494`).
+  Dibatasi ke `bind=127.0.0.1` (bukan `10.66.66.1` seperti `colab-voicebox`) —
+  belum ada host WG lain yang butuh akses, jadi satu-satunya konsumen saat ini
+  adalah proses lokal di hub sendiri; **nol rule `ufw` baru diperlukan** (loopback
+  tak pernah lewat firewall). Kalau nanti ada host lain yang butuh akses, ubah
+  bind ke `10.66.66.1` + tambah `ufw allow from <host> to 10.66.66.1 port 17494
+  proto tcp`, pola sama seperti `colab-voicebox`.
+- **Keep-alive ping-loop** (pola sama `colab-voicebox`) disertakan di notebook —
+  Colab idle-disconnect kalau nol cell "busy".
+
+Jalur final: **hub `127.0.0.1:17494` (socat) → tunnel WireGuard → Colab
+`10.66.66.14:17494` (wireproxy TCPServerTunnel) → Colab `127.0.0.1:11434`
+(Ollama, model `qwen2.5-coder:14b-instruct`)**. Dari hub, panggil langsung
+`curl http://127.0.0.1:17494/api/chat -d '{"model":"qwen2.5-coder:14b-instruct",...}'`.
