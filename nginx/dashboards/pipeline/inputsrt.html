@@ -63,8 +63,14 @@ Teks subtitle di sini..."></textarea>
 
     <label for="modelSel">Model suara</label>
     <select id="modelSel">
-      <option value="gemini-3.1-flash-tts-preview" selected>Gemini 3.1 Flash TTS (id-ID)</option>
+      <option value="gemini-3.1-flash-tts-preview" selected>Gemini 3.1 Flash TTS (id-ID, berbayar)</option>
+      <option value="voicebox-kokoro">Voicebox Kokoro (GPU Colab gratis, eksperimental -- en saja)</option>
     </select>
+    <div id="voiceboxNote" style="display:none; font-size:12px; color:var(--warn); margin-top:4px;">
+      Voicebox jalan di sesi GPU Colab EFEMERAL (bukan server 24/7) -- kalau notebook-nya
+      sedang tak dijalankan, generate akan gagal dgn pesan jelas (bukan hang). Suara Inggris
+      saja utk saat ini, BUKAN id-ID seperti Gemini.
+    </div>
 
     <label for="voiceSel">Suara</label>
     <select id="voiceSel">
@@ -98,6 +104,7 @@ Teks subtitle di sini..."></textarea>
   var cleanedEl = document.getElementById("cleanedText");
   var modelEl = document.getElementById("modelSel");
   var voiceEl = document.getElementById("voiceSel");
+  var voiceboxNoteEl = document.getElementById("voiceboxNote");
   var cleanBtn = document.getElementById("cleanBtn");
   var genBtn = document.getElementById("genBtn");
   var retryBtn = document.getElementById("retryBtn");
@@ -124,12 +131,43 @@ Teks subtitle di sini..."></textarea>
     return h;
   }
 
+  var VOICE_OPTIONS = {
+    "gemini-3.1-flash-tts-preview": [
+      { v: "Enceladus", label: "Enceladus (default)" },
+      { v: "Leda", label: "Leda" },
+      { v: "Zephyr", label: "Zephyr" }
+    ],
+    "voicebox-kokoro": [
+      { v: "af_heart", label: "af_heart (satu2nya preset terverifikasi, Inggris)" }
+    ]
+  };
+
+  function providerLabel(modelId) {
+    return modelId === "voicebox-kokoro" ? "Voicebox Kokoro, GPU Colab gratis" : "Gemini 3.1 Flash TTS";
+  }
+
+  function updateProviderUI() {
+    var isVoicebox = modelEl.value === "voicebox-kokoro";
+    voiceboxNoteEl.style.display = isVoicebox ? "block" : "none";
+    var opts = VOICE_OPTIONS[modelEl.value] || VOICE_OPTIONS["gemini-3.1-flash-tts-preview"];
+    var prevValue = voiceEl.value;
+    voiceEl.innerHTML = "";
+    opts.forEach(function (o, i) {
+      var el = document.createElement("option");
+      el.value = o.v; el.textContent = o.label;
+      if (o.v === prevValue || (i === 0 && opts.every(function (x) { return x.v !== prevValue; }))) el.selected = true;
+      voiceEl.appendChild(el);
+    });
+  }
+  modelEl.addEventListener("change", updateProviderUI);
+  updateProviderUI();
+
   function renderStats(charCount, chunkCount, estCostUsd) {
     stats.innerHTML = "";
     stats.style.display = "block";
     var parts = [
       charCount + " karakter", chunkCount + " chunk",
-      "~$" + estCostUsd + " (estimasi kasar, Gemini 3.1 Flash TTS)"
+      "~$" + estCostUsd + " (estimasi kasar, " + providerLabel(modelEl.value) + ")"
     ];
     stats.textContent = parts.join(" · ");
   }
@@ -143,7 +181,7 @@ Teks subtitle di sini..."></textarea>
     fetch("/api/tts/preview", {
       method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ raw_text: raw })
+      body: JSON.stringify({ raw_text: raw, model_id: modelEl.value })
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
         cleanBtn.disabled = false; cleanBtn.textContent = "Bersihkan jadi narasi (nol biaya)";
@@ -176,8 +214,10 @@ Teks subtitle di sini..."></textarea>
     // token audio (char/8dtk * 25tok/dtk) * $20/1M (tarif gemini-3.1-flash-tts-preview).
     if (stats.style.display !== "block") return;
     var n = cleanedEl.value.length;
-    var cost = ((n / 4 / 1e6) * 1.00) + (((n / 8 * 25) / 1e6) * 20.0);
-    stats.textContent = n + " karakter (setelah revisi) · ~$" + cost.toFixed(4) + " (estimasi kasar, Gemini 3.1 Flash TTS)";
+    var isVoicebox = modelEl.value === "voicebox-kokoro";
+    var cost = isVoicebox ? 0 : (((n / 4 / 1e6) * 1.00) + (((n / 8 * 25) / 1e6) * 20.0));
+    stats.textContent = n + " karakter (setelah revisi) · ~$" + cost.toFixed(4) +
+      " (estimasi kasar, " + providerLabel(modelEl.value) + ")";
   });
 
   var STAGE_LABEL = {
@@ -221,8 +261,21 @@ Teks subtitle di sini..."></textarea>
     fetch("/api/tts/jobs/" + encodeURIComponent(jobId) + "/status", { headers: authHeaders() })
       .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
-        if (res.status === 200 && res.body.ok) renderStatus(res.body.status);
-      }).catch(function () {});
+        if (res.status === 200 && res.body.ok) {
+          renderStatus(res.body.status);
+        } else if (res.status === 404) {
+          // (2026-12-19) Sebelumnya diam total -- job yg dicek sebelum
+          // dibuat (atau salah ID) bikin layar terlihat macet tanpa pesan.
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          genBtn.disabled = false; genBtn.textContent = "Generate & kirim ke RN7";
+          showMsg("Job \"" + jobId + "\" tak ditemukan di server (ID salah, atau job belum dibuat).", "err");
+        } else {
+          showMsg("Gagal ambil status job (HTTP " + res.status + "): " +
+            ((res.body && res.body.error) || "tak diketahui") + " — tetap mencoba…", "warn");
+        }
+      }).catch(function (e) {
+        showMsg("Gagal konek ke server saat cek status: " + e + " — tetap mencoba…", "warn");
+      });
   }
 
   function startPoll(jobId) {

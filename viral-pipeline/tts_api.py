@@ -70,21 +70,49 @@ RN7_IP = "10.66.66.6"
 GCP_SA_FILE = os.path.expanduser("~/.config/gcp-tts/service-account.json")
 GCP_PROJECT = "gemini-tts-wbd1"  # quota project (header x-goog-user-project), BUKAN jangihbot (pilihan eksplisit user)
 GCP_OAUTH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
-ALLOWED_VOICES = ("Enceladus", "Leda", "Zephyr")  # 3 suara Gemini TTS -- Leda+Zephyr ditambah
+ALLOWED_VOICES_GEMINI = ("Enceladus", "Leda", "Zephyr")  # 3 suara Gemini TTS -- Leda+Zephyr ditambah
 # 13/12 (keputusan user, pilihan suara di inputsrt.html), SUDAH diverifikasi nyata (panggilan
 # sungguhan + ffprobe) sebelum dirilis, konsisten pola verifikasi ALLOWED_MODELS di atas
-DEFAULT_VOICE = "Enceladus"  # suara lama (keputusan user 10/12, ganti dari Achernar) -- tetap default
+DEFAULT_VOICE_GEMINI = "Enceladus"  # suara lama (keputusan user 10/12, ganti dari Achernar) -- tetap default
 GCP_LANGUAGE_CODE = "id-ID"
 # HANYA model yg SUDAH diverifikasi nyata (panggilan sungguhan + ffprobe) yg dimasukkan di sini --
 # jangan tambah model lain tanpa tes ulang (voice/model Gemini TTS lain BELUM tentu kompatibel
 # lewat endpoint Cloud TTS yg sama, lihat insiden aiplatform.endpoints.predict 10/12).
-ALLOWED_MODELS = ("gemini-3.1-flash-tts-preview",)  # ganti dari gemini-2.5-flash-tts, keputusan user 10/12
-DEFAULT_MODEL = "gemini-3.1-flash-tts-preview"  # WAJIB suffix "-preview" -- tanpa itu Cloud TTS 400 INVALID_ARGUMENT (diuji nyata)
+ALLOWED_MODELS_GEMINI = ("gemini-3.1-flash-tts-preview",)  # ganti dari gemini-2.5-flash-tts, keputusan user 10/12
+DEFAULT_MODEL_GEMINI = "gemini-3.1-flash-tts-preview"  # WAJIB suffix "-preview" -- tanpa itu Cloud TTS 400 INVALID_ARGUMENT (diuji nyata)
 # Instruksi gaya bicara (field `prompt` di SynthesisInput, TERPISAH dari `text`) --
 # diuji nyata 10/12: teks IDENTIK durasi 6,43dtk (tanpa) vs 7,56dtk (dengan) -- diterima
 # API & benar2 mengubah delivery, bukan diabaikan diam-diam. Bahasa Inggris utk instruksi
 # gaya + teks Indonesia utk isi TERBUKTI jalan bareng (model paham lintas-bahasa).
 STYLE_PROMPT = "Read aloud in a warm sweet, welcoming tone, professional."
+
+# ── Provider ke-2: Voicebox (Kokoro TTS) jalan di GPU gratis Colab, dijangkau via
+# tunnel WireGuard hub-only (peer "colab-voicebox" 10.66.66.8 -- lihat
+# docs/12-wireguard-vpn.md & docs/20-voicebox-colab-audit.md). Hub INI SENDIRI pegang
+# interface wg0, jadi reach peer langsung (bukan lewat socat forwarder punya .50).
+# BEDA FUNDAMENTAL dari Gemini: sesi Colab EFEMERAL (nol selama notebook tak
+# dijalankan user) -- gagal cepat+jelas kalau offline, jangan hang/retry diam-diam.
+VOICEBOX_HOST = "10.66.66.8"
+VOICEBOX_PORT = 17493
+VOICEBOX_HOST_HEADER = "127.0.0.1:17493"  # backend validasi Host header, tolak literal 10.66.66.8
+VOICEBOX_CONNECT_TIMEOUT = 8   # gagal CEPAT kalau sesi Colab mati -- jangan bikin user nunggu lama
+VOICEBOX_POLL_TIMEOUT = 180    # generate+load-model dari cold bisa puluhan detik di GPU gratis
+# Model_id SINTETIS (bukan nama model Google/Kokoro asli) -- penanda provider saja di
+# tabel ALLOWED_MODELS gabungan, JANGAN dikirim harfiah ke API manapun.
+ALLOWED_MODELS_VOICEBOX = ("voicebox-kokoro",)
+DEFAULT_MODEL_VOICEBOX = "voicebox-kokoro"
+# HANYA preset yg SUDAH diverifikasi nyata (panggilan sungguhan 20/12 dari .50 lewat
+# jalur WG ini: /speak->SSE->download, WAV valid) -- pola sama persis ALLOWED_VOICES
+# Gemini di atas, jangan tambah preset lain dari 54 preset Kokoro tanpa tes ulang.
+ALLOWED_VOICES_VOICEBOX = ("af_heart",)
+DEFAULT_VOICE_VOICEBOX = "af_heart"
+
+ALLOWED_MODELS = ALLOWED_MODELS_GEMINI + ALLOWED_MODELS_VOICEBOX
+DEFAULT_MODEL = DEFAULT_MODEL_GEMINI  # default keseluruhan tetap Gemini -- mundur-kompatibel
+
+
+def _resolve_provider(model_id):
+    return "voicebox" if model_id in ALLOWED_MODELS_VOICEBOX else "gemini"
 
 MAX_TEXT_CHARS = 100_000       # sanity cap (bukan limit provider -- cegah salah-tempel/abuse)
 GROUP_SIZE = 10                # kalimat/chunk -- lihat group_chunks()
@@ -325,6 +353,8 @@ def est_cost_usd(char_count, model_id):
     10/12: ~8 char/dtk suara Enceladus id-ID); token audio = durasi*25
     (dokumentasi resmi Google: 25 token/dtk audio). Dibulatkan, BUKAN tagihan
     pasti -- hanya estimasi tampilan utk user."""
+    if model_id in ALLOWED_MODELS_VOICEBOX:
+        return 0.0  # GPU gratis Colab, nol biaya API (genuinely nol, bukan dibulatkan dari kecil)
     text_tokens = char_count / 4
     audio_sec = char_count / 8
     audio_tokens = audio_sec * 25
@@ -378,6 +408,112 @@ def _tts_call(text, model_id, voice_name, access_token):
     return None, last_err
 
 
+def _voicebox_request(method, path, body=None, timeout=VOICEBOX_CONNECT_TIMEOUT):
+    """Panggilan mentah ke backend Voicebox lewat tunnel WG (urllib stdlib, konsisten
+    gaya modul ini). Host header di-override ke 127.0.0.1:17493 krn backend FastAPI
+    validasi Host dan tolak IP WG literal -- lihat docs/12-wireguard-vpn.md."""
+    url = f"http://{VOICEBOX_HOST}:{VOICEBOX_PORT}{path}"
+    headers = {"Host": VOICEBOX_HOST_HEADER}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _voicebox_offline_msg(e):
+    return (f"Voicebox (Colab GPU) tak terjangkau lewat tunnel WG -- sesi Colab "
+            f"kemungkinan sedang tidak aktif/notebook tak dijalankan user. Detail: {e!r}")
+
+
+def _voicebox_ensure_profile(preset_voice_id):
+    """Get-or-create: profil voice Voicebox hidup DI MEMORI/DISK VM Colab yg efemeral
+    (hilang tiap sesi baru), TAPI `/profiles` POST menolak nama yg sudah ada (400,
+    diuji nyata 20/12 -- panggilan ke-2 dlm sesi Colab yg sama gagal kalau asal
+    create-fresh). Jadi: cek dulu via GET /profiles (list), pakai yg sudah ada kalau
+    nama cocok, baru create kalau belum ada sama sekali. Nama dibuat deterministik
+    dari preset_voice_id supaya get-or-create ini idempotent lintas job/chunk."""
+    name = f"tts_api_{preset_voice_id}"
+    try:
+        with _voicebox_request("GET", "/profiles", timeout=VOICEBOX_CONNECT_TIMEOUT) as resp:
+            existing = json.loads(resp.read())
+        for p in existing:
+            if p.get("name") == name:
+                return p["id"], None
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code} saat list profile: {e.read().decode(errors='replace')[:300]}"
+    except Exception as e:
+        return None, _voicebox_offline_msg(e)
+
+    body = {"name": name, "voice_type": "preset",
+            "preset_engine": "kokoro", "preset_voice_id": preset_voice_id, "language": "en"}
+    try:
+        with _voicebox_request("POST", "/profiles", body, timeout=VOICEBOX_CONNECT_TIMEOUT) as resp:
+            return json.loads(resp.read())["id"], None
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code} saat buat profile: {e.read().decode(errors='replace')[:300]}"
+    except Exception as e:
+        return None, _voicebox_offline_msg(e)
+
+
+def _tts_call_voicebox(text, profile_id):
+    """Satu chunk teks -> WAV (via /speak + poll SSE /generate/{id}/status + unduh
+    /audio/{id}), lalu dikonversi ke MP3 di sini SAJA supaya cache/concat/ffprobe
+    di bawah tetap seragam, nol perubahan ke alur Gemini yang sudah ada."""
+    try:
+        with _voicebox_request("POST", "/speak", {"text": text, "profile": profile_id, "engine": "kokoro"},
+                                timeout=15) as resp:
+            gen = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code} saat /speak: {e.read().decode(errors='replace')[:300]}"
+    except Exception as e:
+        return None, _voicebox_offline_msg(e)
+
+    gen_id = gen.get("id")
+    if not gen_id:
+        return None, f"respons /speak tak ada field 'id': {gen}"[:300]
+
+    final_status = None
+    try:
+        with _voicebox_request("GET", f"/generate/{gen_id}/status", timeout=VOICEBOX_POLL_TIMEOUT) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = json.loads(line[len("data:"):].strip())
+                if payload.get("status") in ("completed", "failed", "error"):
+                    final_status = payload
+                    break
+    except Exception as e:
+        return None, f"polling status SSE gagal: {e!r}"[:300]
+
+    if final_status is None or final_status.get("status") != "completed":
+        return None, f"generate Voicebox gagal/tak selesai: {final_status}"[:300]
+
+    try:
+        with _voicebox_request("GET", f"/audio/{gen_id}", timeout=30) as resp:
+            wav_bytes = resp.read()
+    except Exception as e:
+        return None, f"unduh audio Voicebox gagal: {e!r}"[:300]
+
+    if len(wav_bytes) < 1000:
+        return None, f"audio Voicebox cuma {len(wav_bytes)} byte -- kemungkinan kosong/gagal diam-diam."
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+        tmp_wav.write(wav_bytes)
+        tmp_wav_path = tmp_wav.name
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-i", tmp_wav_path, "-codec:a", "libmp3lame", "-qscale:a", "2", "-f", "mp3", "pipe:1"],
+            capture_output=True, timeout=30)
+        if r.returncode != 0 or not r.stdout:
+            return None, f"konversi wav->mp3 gagal (rc={r.returncode}): {(r.stderr or b'').decode(errors='replace')[-300:]}"
+        return r.stdout, None
+    finally:
+        os.unlink(tmp_wav_path)
+
+
 def _run_generate(nid, text, model_id, voice_name):
     jid = f"job-{nid}"
     status = _read_json(_status_path(nid)) or {}
@@ -387,11 +523,20 @@ def _run_generate(nid, text, model_id, voice_name):
         _write_status(nid, status)
         log(f"[{jid}] ERROR @ {stage}: {message}")
 
+    provider = _resolve_provider(model_id)
     try:
-        access_token = load_gcp_access_token()
-        if not access_token:
-            fail("validating", f"Service-account GCP tak ketemu/gagal ditukar token di {GCP_SA_FILE}.")
-            return
+        access_token = None
+        voicebox_profile_id = None
+        if provider == "voicebox":
+            voicebox_profile_id, perr = _voicebox_ensure_profile(voice_name)
+            if voicebox_profile_id is None:
+                fail("validating", f"Voicebox belum siap -- {perr}")
+                return
+        else:
+            access_token = load_gcp_access_token()
+            if not access_token:
+                fail("validating", f"Service-account GCP tak ketemu/gagal ditukar token di {GCP_SA_FILE}.")
+                return
 
         sentences = split_sentences(text)
         chunks = group_chunks(sentences)
@@ -417,7 +562,10 @@ def _run_generate(nid, text, model_id, voice_name):
             if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
                 from_cache += 1
             else:
-                audio, err = _tts_call(chunk_text, model_id, voice_name, access_token)
+                if provider == "voicebox":
+                    audio, err = _tts_call_voicebox(chunk_text, voicebox_profile_id)
+                else:
+                    audio, err = _tts_call(chunk_text, model_id, voice_name, access_token)
                 if audio is None:
                     access_token = None
                     fail("generating_chunks", f"chunk {i + 1}/{len(chunks)} gagal: {err}")
@@ -569,7 +717,8 @@ def _retry(nid):
 
     text_meta = status.get("text_meta") or {}
     model_id = text_meta.get("model_id") or DEFAULT_MODEL
-    voice_name = text_meta.get("voice_name") or DEFAULT_VOICE
+    voice_name = text_meta.get("voice_name") or (
+        DEFAULT_VOICE_VOICEBOX if _resolve_provider(model_id) == "voicebox" else DEFAULT_VOICE_GEMINI)
 
     def _run():
         try:
@@ -653,13 +802,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw_text) > MAX_TEXT_CHARS * 3:  # mentah blm dibersihkan, longgarkan cap
                 self._send(413, {"ok": False, "error": f"input mentah terlalu besar (>{MAX_TEXT_CHARS * 3} char)"})
                 return
+            preview_model_id = (data.get("model_id") or DEFAULT_MODEL).strip()
+            if preview_model_id not in ALLOWED_MODELS:
+                preview_model_id = DEFAULT_MODEL  # estimasi saja, jangan tolak preview gara2 ini
             cleaned, warnings = clean_text(raw_text)
             char_count = len(cleaned)
             chunk_count = len(group_chunks(split_sentences(cleaned))) if cleaned else 0
             self._send(200, {
                 "ok": True, "cleaned_text": cleaned, "warnings": warnings,
                 "char_count": char_count, "chunk_count": chunk_count,
-                "est_cost_usd": est_cost_usd(char_count, DEFAULT_MODEL),
+                "est_cost_usd": est_cost_usd(char_count, preview_model_id),
             })
             return
 
@@ -704,10 +856,13 @@ class Handler(BaseHTTPRequestHandler):
         if model_id not in ALLOWED_MODELS:
             self._send(400, {"ok": False, "error": f"model_id tak valid, harus salah satu: {ALLOWED_MODELS}"})
             return
+        provider = _resolve_provider(model_id)
+        allowed_voices = ALLOWED_VOICES_VOICEBOX if provider == "voicebox" else ALLOWED_VOICES_GEMINI
+        default_voice = DEFAULT_VOICE_VOICEBOX if provider == "voicebox" else DEFAULT_VOICE_GEMINI
 
-        voice_name = (data.get("voice_name") or DEFAULT_VOICE).strip()
-        if voice_name not in ALLOWED_VOICES:
-            self._send(400, {"ok": False, "error": f"voice_name tak valid, harus salah satu: {ALLOWED_VOICES}"})
+        voice_name = (data.get("voice_name") or default_voice).strip()
+        if voice_name not in allowed_voices:
+            self._send(400, {"ok": False, "error": f"voice_name tak valid utk provider '{provider}', harus salah satu: {allowed_voices}"})
             return
 
         with _lock:
