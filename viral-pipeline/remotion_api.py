@@ -88,33 +88,36 @@ def log(*a):
 
 
 def _load_lanes():
-    """2 lane render independen (2026-12-19) -- akun GitHub kedua (clawapp193)
-    ditambah supaya job-N lain tak perlu antre satu akun, DAN ke depan dipakai
-    utk model template render yg berbeda/lebih eksperimental (rencana user,
+    """N lane render independen (2026-12-19 lane-2 clawapp193, 2026-12-20
+    digeneralisasi utk lane-3 clawapp810 dst) -- tiap akun GitHub tambahan
+    bikin job-N lain tak perlu antre satu akun, DAN ke depan dipakai utk
+    model template render yg berbeda/lebih eksperimental (rencana user,
     lihat project memory remotion_studio_render_pipeline). Lane "primary"
     pakai auth `gh` CLI yg SUDAH login (warungbudina-digital) -- token=None
     artinya _gh() tak override env GH_TOKEN, jalur lama (teruji bertahun-
-    tahun) nol berubah. Lane kedua OPSIONAL: kalau file kredensial tak
-    ada/rusak, sistem tetap jalan 1-lane (nol downtime kalau token nanti
-    dicabut/diganti)."""
+    tahun) nol berubah. Tiap lane tambahan di-scan dari
+    ~/.config/github-<nama>/credentials.env (nama lane = suffix folder
+    setelah "github-") -- OPSIONAL per-file: kalau satu file kredensial
+    tak ada/rusak, lane itu di-skip (log, bukan exception) dan lane lain +
+    primary tetap jalan (nol downtime kalau satu token nanti dicabut/
+    diganti)."""
     lanes = {"primary": {"repo": "warungbudina-digital/remotion-gha-test", "token": None}}
-    cred_path = os.path.expanduser("~/.config/github-clawapp193/credentials.env")
-    try:
-        env = {}
-        with open(cred_path) as f:
-            for line in f:
-                line = line.strip()
-                if "=" in line and not line.startswith("#"):
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip()
-        if env.get("GH_TOKEN") and env.get("GH_REPO"):
-            lanes["clawapp193"] = {"repo": env["GH_REPO"], "token": env["GH_TOKEN"]}
-        else:
-            log(f"lane clawapp193 tak dimuat: {cred_path} ada tapi GH_TOKEN/GH_REPO kosong")
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log(f"lane clawapp193 tak dimuat (bukan fatal, 1-lane mode): {e!r}"[:300])
+    for cred_path in sorted(glob.glob(os.path.expanduser("~/.config/github-*/credentials.env"))):
+        lane_name = os.path.basename(os.path.dirname(cred_path)).removeprefix("github-")
+        try:
+            env = {}
+            with open(cred_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if "=" in line and not line.startswith("#"):
+                        k, v = line.split("=", 1)
+                        env[k.strip()] = v.strip()
+            if env.get("GH_TOKEN") and env.get("GH_REPO"):
+                lanes[lane_name] = {"repo": env["GH_REPO"], "token": env["GH_TOKEN"]}
+            else:
+                log(f"lane {lane_name} tak dimuat: {cred_path} ada tapi GH_TOKEN/GH_REPO kosong")
+        except Exception as e:
+            log(f"lane {lane_name} tak dimuat (bukan fatal, lane lain tetap jalan): {e!r}"[:300])
     return lanes
 
 
