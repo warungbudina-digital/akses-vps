@@ -584,3 +584,9 @@ dibuktikan via notebook TERPISAH `remotion_render_check.ipynb` (nol Ollama/GPU
 model (lupa import `spring`/`staticFile`) GAGAL render nyata, kode HASIL
 LINTER LULUS render nyata+non-blank -- bukti definitif, bukan cuma lolos unit
 test regex.
+
+**✅ Linter TERPASANG di jalur nyata**: `colab-experiments/remotion-coder/remotion_coder_client.py`
+(hub-side, bukan Colab) membungkus panggilan tunnel supaya linter OTOMATIS
+jalan tiap generate komponen asli lewat `curl`/script ini -- sebelumnya linter
+cuma hidup di notebook eval sekali-jalan. Dipakai: `python3 remotion_coder_client.py
+<nama> "<prompt>"`.
