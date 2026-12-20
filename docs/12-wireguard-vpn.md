@@ -562,3 +562,12 @@ Jalur final: **hub `127.0.0.1:17494` (socat) → tunnel WireGuard → Colab
 `10.66.66.14:17494` (wireproxy TCPServerTunnel) → Colab `127.0.0.1:11434`
 (Ollama, model `qwen2.5-coder:14b-instruct`)**. Dari hub, panggil langsung
 `curl http://127.0.0.1:17494/api/chat -d '{"model":"qwen2.5-coder:14b-instruct",...}'`.
+
+**✅ Diverifikasi E2E nyata dari hub (2026-12-20)**, bukan cuma `wg show`
+handshake: `curl 127.0.0.1:17494/api/tags` → model ter-listing hidup;
+`curl 127.0.0.1:17494/api/chat` prompt "15*15?" → jawab **"225" BENAR**,
+round-trip **0,714 detik** (model sudah warm). Keep-alive ping-loop notebook
+terkonfirmasi jalan (3+ iterasi `internet: OK | ollama: OK` tiap 60 detik).
+Satu-satunya catatan: `datetime.utcnow()` di cell keep-alive kena
+`DeprecationWarning` Python (bukan bug fungsional, cuma API lama yg akan
+dihapus versi Python mendatang).
