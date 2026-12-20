@@ -571,3 +571,16 @@ terkonfirmasi jalan (3+ iterasi `internet: OK | ollama: OK` tiap 60 detik).
 Satu-satunya catatan: `datetime.utcnow()` di cell keep-alive kena
 `DeprecationWarning` Python (bukan bug fungsional, cuma API lama yg akan
 dihapus versi Python mendatang).
+
+**Catatan operasional**: keep-alive loop cuma jaga server Ollama HIDUP (ping
+`/api/tags`), TAK menjaga model `qwen2.5-coder:14b-instruct` tetap di VRAM --
+Ollama unload otomatis setelah idle (~5 menit default). Request pertama
+setelah idle lama kena cold-load ~30 detik (`load_duration` terukur 30,4dtk),
+baru cepat lagi (<1dtk) sesudahnya. Bukan bug, karakteristik default Ollama.
+
+**✅ Linter auto-fix import** (lihat [[project_remotion_coder_colab_eval]])
+dibuktikan via notebook TERPISAH `remotion_render_check.ipynb` (nol Ollama/GPU
+-- ambil slot sesi CPU terpisah, nol disrupsi ke service yg live): kode RAW
+model (lupa import `spring`/`staticFile`) GAGAL render nyata, kode HASIL
+LINTER LULUS render nyata+non-blank -- bukti definitif, bukan cuma lolos unit
+test regex.
