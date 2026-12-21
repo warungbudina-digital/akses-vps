@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upload video — viral pipeline</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --border:#2a2f3a; --text:#e6e8eb; --muted:#9aa3af;
+          --accent:#4f8cff; --ok:#3ecf8e; --err:#ff5d5d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:560px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 20px; font-size:13px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:16px 0 6px; }
+  input[type=text], input[type=password], input[type=file], textarea, select {
+    width:100%; padding:10px 12px; background:var(--card); border:1px solid var(--border);
+    border-radius:8px; color:var(--text); font-size:15px; font-family:inherit;
+  }
+  textarea { resize:vertical; min-height:60px; }
+  button { margin-top:20px; width:100%; padding:12px; border:none; border-radius:8px;
+    background:var(--accent); color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #msg { margin-top:14px; font-size:14px; padding:10px 12px; border-radius:8px; display:none; }
+  #msg.ok { display:block; background:rgba(62,207,142,.12); color:var(--ok); border:1px solid rgba(62,207,142,.3); }
+  #msg.err { display:block; background:rgba(255,93,93,.12); color:var(--err); border:1px solid rgba(255,93,93,.3); }
+  #progwrap { margin-top:14px; display:none; }
+  #progbar { height:8px; border-radius:4px; background:var(--card); border:1px solid var(--border); overflow:hidden; }
+  #progfill { height:100%; width:0%; background:var(--accent); transition:width .15s; }
+  #progtext { margin-top:6px; font-size:12px; color:var(--muted); }
+  details { margin-top:28px; color:var(--muted); font-size:13px; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Upload video lokal</h1>
+  <p class="sub">Video dari file lokal (bukan link) -- dianalisa SAMA PERSIS video dari URL, tanpa download. File dikirim per-potongan (tak ada batas ukuran praktis).</p>
+
+  <form id="f">
+    <label for="file">File video</label>
+    <input type="file" id="file" accept="video/mp4,video/quicktime,video/x-matroska,video/webm,video/x-msvideo,.mp4,.mov,.mkv,.webm,.avi,.m4v" required>
+
+    <label for="title">Judul (opsional)</label>
+    <input type="text" id="title" placeholder="dibiarkan kosong = pakai nama file">
+
+    <label for="category">Kategori</label>
+    <select id="category">
+      <option value="viral_video">viral_video</option>
+      <option value="menuju_viral_video">menuju_viral_video</option>
+    </select>
+
+    <label for="language">Bahasa audio (utk subtitle whisper)</label>
+    <select id="language">
+      <option value="">(default server, saat ini Indonesia)</option>
+      <option value="id">Indonesia</option>
+      <option value="en">Inggris</option>
+      <option value="auto">Auto-detect</option>
+    </select>
+
+    <label for="note">Catatan (opsional)</label>
+    <textarea id="note" placeholder="mis. referensi hook kuat, dari kompetitor X"></textarea>
+
+    <button type="submit" id="btn">Upload &amp; masukkan ke antrean</button>
+  </form>
+
+  <div id="progwrap">
+    <div id="progbar"><div id="progfill"></div></div>
+    <div id="progtext"></div>
+  </div>
+  <div id="msg"></div>
+
+  <details>
+    <summary>Token akses</summary>
+    <label for="token">Bearer token (disimpan di browser ini saja)</label>
+    <input type="password" id="token" placeholder="tempel token sekali, lalu tersimpan">
+  </details>
+
+  <p class="sub" style="margin-top:28px;">Lihat antrean &amp; hasil: <a href="/">dashboard</a> &middot; <a href="/input.html">input URL</a> &middot; <a href="/manual-fetch.html">manual-fetch footage</a> &middot; <a href="/input_remotion.html">render Remotion</a> &middot; <a href="/inputsrt.html">generate narasi TTS</a></p>
+</div>
+
+<script>
+(function () {
+  var TOKEN_KEY = "viral_dashboard_token";
+  var CHUNK_SIZE = 20 * 1024 * 1024; // 20MB -- jauh di bawah client_max_body_size global (64MB) nginx
+  var MAX_CHUNK_RETRIES = 3;
+  var EXT_ALLOW = ["mp4", "mov", "mkv", "webm", "avi", "m4v"];
+
+  var tokenEl = document.getElementById("token");
+  try { tokenEl.value = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+
+  var form = document.getElementById("f");
+  var fileEl = document.getElementById("file");
+  var btn = document.getElementById("btn");
+  var msg = document.getElementById("msg");
+  var progwrap = document.getElementById("progwrap");
+  var progfill = document.getElementById("progfill");
+  var progtext = document.getElementById("progtext");
+
+  function showMsg(cls, text) {
+    msg.className = cls; msg.style.display = "block"; msg.textContent = text;
+  }
+  function hideMsg() { msg.className = ""; msg.style.display = "none"; }
+  function setProgress(sentBytes, totalBytes, label) {
+    progwrap.style.display = "block";
+    var pct = totalBytes ? Math.min(100, Math.round(sentBytes / totalBytes * 100)) : 0;
+    progfill.style.width = pct + "%";
+    progtext.textContent = label;
+  }
+
+  // Treat non-200 ATAU JSON tak valid ATAU ok:false sbg GAGAL -- jangan
+  // pernah anggap diam/redirect/HTML balik (mis. Cloudflare Access re-login,
+  // 413, 524) sbg sukses. Lihat memory feedback_kegagalan_menyamar_sukses.md.
+  function postJSON(path, headers, body) {
+    return fetch(path, { method: "POST", headers: headers, body: body }).then(function (r) {
+      return r.text().then(function (t) {
+        var j;
+        try { j = JSON.parse(t); } catch (e) {
+          throw new Error("respons server bukan JSON (status " + r.status + "): " + t.slice(0, 200));
+        }
+        if (!r.ok && r.status !== 409) {
+          throw new Error((j && j.error) || ("HTTP " + r.status));
+        }
+        return { status: r.status, body: j };
+      });
+    });
+  }
+
+  function uploadChunk(session, index, blob, token, attempt) {
+    attempt = attempt || 0;
+    return postJSON(
+      "/api/upload/chunk?session=" + encodeURIComponent(session) + "&index=" + index,
+      { "Authorization": "Bearer " + token, "Content-Type": "application/octet-stream" },
+      blob
+    ).then(function (res) {
+      if (res.status === 409) {
+        throw new Error("chunk " + index + " tak berurutan: " + (res.body && res.body.error));
+      }
+      if (!res.body || !res.body.ok) {
+        throw new Error("chunk " + index + " ditolak: " + (res.body && res.body.error));
+      }
+      return res.body;
+    }).catch(function (e) {
+      if (attempt < MAX_CHUNK_RETRIES) {
+        return new Promise(function (resolve) { setTimeout(resolve, 1500 * (attempt + 1)); })
+          .then(function () { return uploadChunk(session, index, blob, token, attempt + 1); });
+      }
+      throw e;
+    });
+  }
+
+  function uploadAllChunks(file, session, token) {
+    var total = file.size;
+    var nChunks = Math.ceil(total / CHUNK_SIZE) || 1;
+    var i = 0;
+    function next() {
+      if (i >= nChunks) return Promise.resolve();
+      var start = i * CHUNK_SIZE, end = Math.min(start + CHUNK_SIZE, total);
+      var blob = file.slice(start, end);
+      setProgress(start, total, "Mengirim potongan " + (i + 1) + "/" + nChunks + " ("
+        + Math.round(start / 1048576) + "MB / " + Math.round(total / 1048576) + "MB)...");
+      return uploadChunk(session, i, blob, token).then(function () {
+        setProgress(end, total, "Terkirim " + Math.round(end / 1048576) + "MB / " + Math.round(total / 1048576) + "MB");
+        i++;
+        return next();
+      });
+    }
+    return next();
+  }
+
+  function genSession() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    // fallback RFC4122-ish, browser lama tanpa crypto.randomUUID
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
+      var r = Math.random() * 16 | 0, v = c === "x" ? r : (r & 0x3 | 0x8);
+      return v.toString(16);
+    });
+  }
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    hideMsg();
+    var file = fileEl.files[0];
+    var token = tokenEl.value.trim();
+    var title = document.getElementById("title").value.trim();
+    var category = document.getElementById("category").value;
+    var language = document.getElementById("language").value;
+    var note = document.getElementById("note").value.trim();
+
+    if (!file) return;
+    if (!token) { showMsg("err", "Isi token akses dulu (lihat bagian \"Token akses\")."); return; }
+    var ext = (file.name.split(".").pop() || "").toLowerCase();
+    if (EXT_ALLOW.indexOf(ext) === -1) {
+      showMsg("err", "Ekstensi ." + ext + " tak didukung (harus salah satu: " + EXT_ALLOW.join(", ") + ")");
+      return;
+    }
+    try { localStorage.setItem(TOKEN_KEY, token); } catch (e) {}
+
+    var session = genSession();
+    btn.disabled = true; btn.textContent = "Mengupload...";
+    setProgress(0, file.size, "Memulai upload...");
+
+    uploadAllChunks(file, session, token)
+      .then(function () {
+        setProgress(file.size, file.size, "Semua potongan terkirim, menyelesaikan...");
+        return postJSON("/api/upload/complete",
+          { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+          JSON.stringify({
+            session: session, ext: ext, category: category, note: note,
+            language: language, title: title || file.name
+          }));
+      })
+      .then(function (res) {
+        btn.disabled = false; btn.textContent = "Upload & masukkan ke antrean";
+        if (res.body && res.body.ok) {
+          showMsg("ok", "Masuk antrean, id #" + res.body.id + ".");
+          form.reset();
+          progwrap.style.display = "none";
+        } else {
+          showMsg("err", (res.body && res.body.error) || "Gagal menyelesaikan upload (tak diketahui).");
+        }
+      })
+      .catch(function (e) {
+        btn.disabled = false; btn.textContent = "Upload & masukkan ke antrean";
+        showMsg("err", "Upload gagal: " + (e && e.message ? e.message : e));
+      });
+  });
+})();
+</script>
+</body>
+</html>

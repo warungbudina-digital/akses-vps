@@ -55,6 +55,7 @@ details{margin-top:20px;color:var(--mut);font-size:13px}
 #msg{margin-top:14px;font-size:14px;padding:10px 12px;border-radius:8px;display:none}
 #msg.ok{display:block;background:rgba(12,163,12,.10);color:var(--good);border:1px solid rgba(12,163,12,.3)}
 #msg.err{display:block;background:rgba(227,73,72,.12);color:var(--bad);border:1px solid rgba(227,73,72,.3)}
+#msg.warn{display:block;background:rgba(250,178,25,.16);color:#a06600;border:1px solid rgba(250,178,25,.4)}
 #banner{display:none;margin:16px 0;padding:12px 14px;border-radius:8px;
  background:rgba(250,178,25,.14);border:1px solid rgba(250,178,25,.35);font-size:13px}
 footer{margin-top:28px;padding-top:14px;border-top:1px solid var(--border);font-size:11.5px;color:var(--mut)}
@@ -86,7 +87,7 @@ a{color:var(--accent)}
   </details>
 
   <footer>Fetch nyata (unduh+push RN7) dilakukan chunk per 5 fase, disk-guard aktif.
-    Lihat <a href="/">dashboard</a> · <a href="/input.html">input URL baru</a>.</footer>
+    Lihat <a href="/">dashboard</a> · <a href="/input.html">input URL baru</a> · <a href="/upload.html">upload video lokal</a> · <a href="/input_remotion.html">render Remotion</a> · <a href="/inputsrt.html">generate narasi TTS</a>.</footer>
 </div>
 
 <script>
@@ -110,9 +111,12 @@ a{color:var(--accent)}
       return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c];
     });
   }
-  function showMsg(text, ok) {
+  // cls: "ok" | "err" | "warn" (ganti dari boolean true/err lama, supaya
+  // kegagalan transient -- cek status gagal konek/404 -- bisa dibedakan
+  // visual dari error permanen, bukan dipaksa jadi merah semua / diam saja).
+  function showMsg(text, cls) {
     var m = document.getElementById("msg");
-    m.textContent = text; m.className = ok ? "ok" : "err";
+    m.textContent = text; m.className = cls || "err";
   }
 
   var jobSel = document.getElementById("job");
@@ -221,21 +225,21 @@ a{color:var(--accent)}
     // connect+devices, bisa sampai ~30dtk kalau RN7 lambat/Doze) SEBELUM
     // respons apa pun balik. Tanpa baris ini tombol cuma diam keabuan
     // selama itu, terlihat seperti "tak ada reaksi" (temuan user 6/11).
-    showMsg("Memulai... (cek RN7 dulu, bisa sampai ~30 detik)", true);
+    showMsg("Memulai... (cek RN7 dulu, bisa sampai ~30 detik)", "ok");
     fetch("/api/manual-fetch/jobs/" + currentJobId + "/start", {
       method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload)
     }).then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
       .then(function (res) {
         btnStart.disabled = false; btnResume.disabled = false;
-        if (res.status === 202) { showMsg("Fetch dimulai, memantau status…", true); pollStatus(currentJobId); return; }
-        if (res.status === 200 && res.body.ok) { showMsg(res.body.message, true); return; }
-        if (res.status === 409) { showMsg("Ada run lain sedang jalan: " + res.body.error, false); return; }
-        if (res.status === 507) { showMsg("Disk hub tak cukup: " + res.body.error, false); return; }
-        if (res.status === 503) { showMsg("RN7 tak terjangkau: " + res.body.error, false); return; }
-        showMsg(res.body.error || "gagal (tak diketahui)", false);
+        if (res.status === 202) { showMsg("Fetch dimulai, memantau status…", "ok"); pollStatus(currentJobId); return; }
+        if (res.status === 200 && res.body.ok) { showMsg(res.body.message, "ok"); return; }
+        if (res.status === 409) { showMsg("Ada run lain sedang jalan: " + res.body.error, "err"); return; }
+        if (res.status === 507) { showMsg("Disk hub tak cukup: " + res.body.error, "err"); return; }
+        if (res.status === 503) { showMsg("RN7 tak terjangkau: " + res.body.error, "err"); return; }
+        showMsg(res.body.error || "gagal (tak diketahui)", "err");
       })
-      .catch(function (e) { btnStart.disabled = false; btnResume.disabled = false; showMsg("Gagal kontak server: " + e, false); });
+      .catch(function (e) { btnStart.disabled = false; btnResume.disabled = false; showMsg("Gagal kontak server: " + e, "err"); });
   }
 
   btnStart.addEventListener("click", function () { startFetch(collectPayload()); });
@@ -256,9 +260,32 @@ a{color:var(--accent)}
 
   function pollStatus(numId, once) {
     fetch("/api/manual-fetch/jobs/" + numId + "/status", { headers: authHeaders() })
-      .then(function (r) { if (r.status === 404) return null; return r.json(); })
+      .then(function (r) {
+        if (r.status === 404) return { __notfound: true };
+        if (!r.ok) return { __httperr: r.status };
+        return r.json();
+      })
       .then(function (d) {
-        if (!d || !d.ok) return;
+        // (2026-12-19) Ketiga cabang di bawah dulu DIAM total (404 -> return
+        // null -> "if (!d) return" tanpa pesan; network error -> catch kosong
+        // "diam, coba lagi") -- kalau job salah ID atau server lagi hiccup
+        // sesaat, layar cuma diam, terlihat macet persis pola yg sudah
+        // beberapa kali tercatat di halaman pipeline lain.
+        if (d && d.__notfound) {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          showMsg("Job ini tak ditemukan lagi di server (ID salah, atau data sudah direset).", "err");
+          return;
+        }
+        if (d && d.__httperr) {
+          showMsg("Gagal ambil status (HTTP " + d.__httperr + ") — tetap mencoba…", "warn");
+          pollTimer = setTimeout(function () { pollStatus(numId); }, 3000);
+          return;
+        }
+        if (!d || !d.ok) {
+          showMsg("Gagal ambil status: " + ((d && d.error) || "respons tak terduga") + " — tetap mencoba…", "warn");
+          pollTimer = setTimeout(function () { pollStatus(numId); }, 3000);
+          return;
+        }
         var s = d.status;
         renderOutcomes(s.phases);
         if (s.state === "running") {
@@ -267,7 +294,7 @@ a{color:var(--accent)}
           // dari klik sampai selesai (bisa 1-5mnt utk banyak fase), terlihat
           // macet walau backend jalan normal di background (temuan 6/11).
           showMsg("Fetch berjalan: chunk " + (s.chunks_done || 0) + "/" + (s.chunks_total || "?") +
-                  "... (unduh+push ke RN7)", true);
+                  "... (unduh+push ke RN7)", "ok");
           pollTimer = setTimeout(function () { pollStatus(numId); }, 3000);
           return;
         }
@@ -280,7 +307,7 @@ a{color:var(--accent)}
         }
         if (s.state === "done") {
           bannerEl.style.display = "none";
-          showMsg(s.message || "Selesai.", true);
+          showMsg(s.message || "Selesai.", "ok");
           return;
         }
         if (s.state === "done_partial") {
@@ -296,7 +323,10 @@ a{color:var(--accent)}
           return;
         }
       })
-      .catch(function () { /* diam, coba lagi poll berikutnya */ });
+      .catch(function (e) {
+        showMsg("Gagal konek ke server saat cek status: " + e + " — tetap mencoba…", "warn");
+        pollTimer = setTimeout(function () { pollStatus(numId); }, 3000);
+      });
   }
 
   loadJobs();
