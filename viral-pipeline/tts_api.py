@@ -207,7 +207,11 @@ def norm_id(raw):
 
 
 def _job_dir(nid):
-    return os.path.join(REPRO_DIR, f"job-{nid}", "tts")
+    # ✅2026-12-21: sama persis fix remotion_api.py -- nid "<id>-short" nest ke
+    # folder job UTAMA (reproductions/job-<id>/tts/), BUKAN folder top-level
+    # terpisah job-<id>-short/ (yg tak pernah dibuat siapa pun).
+    base = nid[:-len("-short")] if nid.endswith("-short") else nid
+    return os.path.join(REPRO_DIR, f"job-{base}", "tts")
 
 
 def _status_path(nid):
@@ -394,11 +398,24 @@ def _tts_call(text, model_id, voice_name, access_token):
         except urllib.error.HTTPError as e:
             err_body = e.read().decode(errors="replace")[:500]
             last_err = f"HTTP {e.code}: {err_body}"
-            # 429 = rate limit, retry biasa. 400 "usage guidelines" TERBUKTI 10/12 bisa
-            # false-positive SESAAT (job-10 chunk 17: gagal sekali, retry manual 3x langsung
-            # sukses semua, teks sama persis, nol diedit) -- retry sebelum nyerah, tapi kalau
-            # tetap gagal 3x beruntun anggap genuinely diblokir (jangan retry selamanya).
-            if (e.code == 429 or (e.code == 400 and "usage guidelines" in err_body.lower())) and attempt < 2:
+            # 429 = rate limit, retry biasa. 400 TERBUKTI 10/12+21/12 bisa false-positive
+            # SESAAT (job-10 chunk 17 "usage guidelines"; job-31 chunk 2 "Request contains
+            # an invalid argument"/INVALID_ARGUMENT -- literal beda, SAMA transient, retry
+            # manual teks identik langsung sukses) -- dulu cuma substring "usage guidelines"
+            # yg di-retry, job-31 chunk 2 lolos filter itu & gagal final padahal cuma perlu
+            # dicoba ulang. Perlebar ke SEMUA 400 (masih dibatasi 3x percobaan spt sebelumnya
+            # -- kalau genuinely diblokir tetap nyerah, cuma lebih lambat 10-15dtk).
+            if (e.code == 429 or e.code == 400) and attempt < 2:
+                time.sleep(5)
+                continue
+            break
+        except TimeoutError as e:
+            # (2026-12-21, job-31 chunk 6) "The read operation timed out" -- chunk
+            # lain di job SAMA (sebelum & sesudah retry) sukses normal, jadi ini 1
+            # request yg kebetulan lambat/macet, bukan masalah struktural. Sama
+            # spt 429/400 di atas: retry dulu, tetap dibatasi 3x percobaan.
+            last_err = repr(e)[:300]
+            if attempt < 2:
                 time.sleep(5)
                 continue
             break

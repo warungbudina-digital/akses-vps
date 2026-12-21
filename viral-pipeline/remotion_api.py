@@ -196,7 +196,15 @@ def norm_id(raw):
 
 
 def _job_dir(nid):
-    return os.path.join(REPRO_DIR, f"job-{nid}", "remotion")
+    # ✅2026-12-21: nid "<id>-short" (lihat ir_to_vn.py pick_short_window()) TAK
+    # dapat folder top-level sendiri -- file turunan short (ir.json/srt/props/
+    # scenespec) selalu ditulis orchestrator.py/ir_to_vn.py/package_remotion_
+    # handoff.py DI DALAM folder job UTAMA (reproductions/job-<id>/), cuma nama
+    # file-nya dikasih akhiran -short. Tanpa strip ini, _job_dir("26-short")
+    # akan resolve ke reproductions/job-26-short/remotion/ (folder lain yg TAK
+    # PERNAH dibuat) -- render/narasi short jadi "file tak ketemu" terus.
+    base = nid[:-len("-short")] if nid.endswith("-short") else nid
+    return os.path.join(REPRO_DIR, f"job-{base}", "remotion")
 
 
 def _props_path(nid):
@@ -226,8 +234,14 @@ def _narration_path(nid):
     """Konvensi nama tetap dari tts_api.py -- JANGAN cocok file `.OLD-*` (versi lama
     yg sengaja disisihkan, lihat reproductions/job-10/tts/). Provider ganti ElevenLabs
     -> Gemini TTS 2026-12-10: cek nama baru dulu, fallback ke nama lama utk job lama
-    yang narasinya sudah digenerate sebelum migrasi (jangan patahkan job-10 dkk)."""
-    tts_dir = os.path.join(REPRO_DIR, f"job-{nid}", "tts")
+    yang narasinya sudah digenerate sebelum migrasi (jangan patahkan job-10 dkk).
+
+    (2026-12-21) Tulis ULANG pakai pola _job_dir() (strip "-short" ke folder
+    job UTAMA) -- fungsi ini TAK reuse _job_dir() krn subfolder beda ("tts",
+    bukan "remotion"), tapi aturan nest-nya harus SAMA PERSIS, jangan sampai
+    cuma _job_dir() yg kebenerin sementara fungsi ini tetap pakai nid mentah."""
+    base = nid[:-len("-short")] if nid.endswith("-short") else nid
+    tts_dir = os.path.join(REPRO_DIR, f"job-{base}", "tts")
     gemini_path = os.path.join(tts_dir, f"job-{nid}-narration-gemini.mp3")
     if os.path.isfile(gemini_path):
         return gemini_path
@@ -533,8 +547,10 @@ def _narration_mismatch_hint(nid):
     """Baca tts/job-<id>.narration-realign-status.json (kalau ada) utk kasih
     petunjuk konkret di pesan error -- bukan cuma angka selisih durasi. File
     ini opsional (job era ElevenLabs lama tak punya), jadi absennya BUKAN error,
-    cuma fallback ke pesan generik."""
-    realign_path = os.path.join(REPRO_DIR, f"job-{nid}", "tts",
+    cuma fallback ke pesan generik. (2026-12-21) nest "-short" ke folder job
+    utama, sama persis _job_dir()/_narration_path()."""
+    base = nid[:-len("-short")] if nid.endswith("-short") else nid
+    realign_path = os.path.join(REPRO_DIR, f"job-{base}", "tts",
                                  f"job-{nid}.narration-realign-status.json")
     realign = _read_json(realign_path)
     if not realign:

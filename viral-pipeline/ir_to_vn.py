@@ -31,13 +31,35 @@ Best-effort: kalau ~/.config/gemini/credentials.env belum diisi atau API
 gagal, teks ASLI dipakai + WARNING ke stderr (job TAK pernah gagal gara-gara
 ini). Nonaktifkan sementara dgn --no-gemini-rewrite.
 
-Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6] [--no-gemini-rewrite]
+Pakai:  ir_to_vn.py <ir.json> [--out DIR/basename] [--min-phase-sec 6] [--no-gemini-rewrite] [--no-short]
 """
 import json, sys, os, time, argparse, re, shlex, subprocess
 from collections import Counter
 import gemini_common
 
-GEMINI_GROUP_SIZE = 40  # segmen/panggilan -- kecil cukup, batasi blast-radius 1 grup gagal + respons JSON tetap ringkas
+# ✅2026-12-21 (permintaan user): selain output video utama, ir_to_vn.py SEKARANG
+# juga menghasilkan "short" -- potongan <90dtk (muat FB Reels asli 3-90dtk & YouTube
+# Shorts <=3menit) dari bagian paling menarik, WAJIB vertikal 9:16, WAJIB lewat edit
+# manual VN Editor SAMA SEPERTI video utama (lihat pick_short_window()/build_short_ir()
+# + build_vn_outputs() dipanggil 2x di main()). Short diperlakukan sbg "job sibling"
+# id `<job>-short` di SELURUH tahap hilir (remotion_api.py/premiere_pipeline.py cuma
+# string-interpolate job id, nol kode baru perlu di situ).
+SHORT_SKIP_IF_TOTAL_UNDER_SEC = 90  # video sumber sudah pendek -> short tak perlu
+SHORT_MIN_SEC = 20   # di bawah ini, gabung fase berikutnya (jaga "unit pikiran utuh")
+SHORT_MAX_SEC = 70   # sisakan ruang CTA (~4dtk) spy total tetap <90dtk
+SHORT_CTA_TEXT = "Untuk video lengkapnya, kunjungi channel ini"
+SHORT_CTA_DUR_SEC = 3.5
+SHORT_CTA_GAP_SEC = 0.3  # jeda kecil sebelum CTA muncul, bukan nempel langsung
+
+GEMINI_GROUP_SIZE = 20  # segmen/panggilan -- (2026-12-14) DIKECILKAN dari 40 --
+# job-25 KONSISTEN gagal format di grup pertama (40 segmen ASR padat/pendek
+# gaya Forbes Daily Briefing, respons Gemini keliru gabung beberapa baris jadi
+# lebih sedikit dari 40 walau instruksi eksplisit "JAGA jumlah baris PERSIS")
+# -- gagal 2x berturut di grup SAMA (bukan transient 429, beda pesan error
+# tiap percobaan: 34 vs 40, lalu 25 vs 40), baru hilang total begitu grup
+# diperkecil ke 20. Juga sengaja menambah jumlah panggilan/video (blast-radius
+# makin kecil per grup) -- trade-off masuk akal skrg krn sleep antar-grup juga
+# sudah naik ke 4.5dtk (lihat bawah), kuota RPM 15/menit msh jauh dari penuh.
 
 # rescore_keywords() -- lihat fungsi di bawah. Konstanta SAMA dgn orchestrator.py
 # (duplikasi sengaja, skrip ini dipanggil orchestrator SEBAGAI subprocess
@@ -158,7 +180,11 @@ def rewrite_segments_gemini(segs, target_lang=None, source_name=None):
             )
         rewritten = None
         last_err = None
-        attempts = 2 if target_lang else 1  # translate gagal -> coba ulang sekali, beda dari rewrite biasa
+        attempts = 2  # SIMETRIS utk translate MAUPUN rewrite biasa -- sblm 13/12 cuma
+        # translate yg dicoba ulang (attempts=1 utk rewrite biasa), jadi 1 kegagalan
+        # transient (429/503) di jalur rewrite-biasa LANGSUNG permanen fallback teks
+        # asli tanpa kesempatan kedua -- akar nyata job-22/23 (0/0% ditulis ulang,
+        # lihat project_gemini_rewrite_caption.md).
         for attempt in range(attempts):
             try:
                 raw = gemini_common.generate(prompt, api_key, model, json_mode=True)
@@ -171,7 +197,9 @@ def rewrite_segments_gemini(segs, target_lang=None, source_name=None):
             except Exception as e:
                 last_err = e
                 if attempt + 1 < attempts:
-                    time.sleep(2)
+                    # 429 (rate-limit) butuh napas lebih panjang drpd error lain (mis.
+                    # JSON cacat) -- retry cepat utk itu percuma, limit RPM blm reset.
+                    time.sleep(10 if "429" in str(e) else 2)
         if rewritten is None:
             failed_groups += 1
             label = "PENTING: terjemahan GAGAL, teks ASLI (belum diterjemahkan) tetap terpakai" if target_lang else "pakai teks asli"
@@ -182,7 +210,12 @@ def rewrite_segments_gemini(segs, target_lang=None, source_name=None):
                 segs[i]["text"] = new_txt.strip()
         done += len(group_idx)
         if g0 + GEMINI_GROUP_SIZE < len(idx):
-            time.sleep(1.5)  # jaga rate-limit free-tier antar panggilan
+            # (2026-12-14) 1.5dtk SALAH -- izinkan sampai 40 panggilan/menit, padahal
+            # limit resmi TERVERIFIKASI gemini-3.5-flash-lite cuma 15 RPM (lihat
+            # gemini_common.py baris ~30). 4.5dtk = jaga di bawah 15/menit + marjin.
+            # Akar nyata kegagalan job-21/22/23/25/26/27 saat >1 job diproses back-to-
+            # back dlm 1 siklus drain (kuota RPM terbagi antar-job, bukan per-job).
+            time.sleep(4.5)
     if target_lang and failed_groups:
         print(f"[gemini] PERINGATAN KERAS: {failed_groups} kelompok GAGAL diterjemahkan ke "
               f"'{target_lang}' -- story-script.md/.srt job ini CAMPUR bahasa, WAJIB cek manual "
@@ -218,6 +251,127 @@ def rescore_keywords(video_path, scene_requests):
     except Exception as e:
         print(f"[rescore] gagal ({e!r}) -- pakai highlighted_word analyzer asli.", file=sys.stderr)
         return None
+
+def pick_short_window(segs, ph, strong_hook_ts, total_dur):
+    """Pilih 1 jendela waktu [start,end] utk jadi "short" (<90dtk). Best-effort
+    PENUH, pola sama rewrite_segments_gemini() -- gagal API/respons tak valid
+    JANGAN PERNAH gagalkan job utama, cukup fallback atau None (main() lantas
+    skip short sepenuhnya).
+
+    Minta Gemini pilih 1 INDEKS fase dari `ph` (phases(), sudah dikelompokkan
+    jadi beat naratif) -- BUKAN minta Gemini mengarang timestamp bebas, LLM
+    lemah di aritmatika presisi & rawan hasilkan rentang invalid/overlap;
+    memilih dari daftar kandidat yang sudah pasti valid jauh lebih aman."""
+    if total_dur <= SHORT_SKIP_IF_TOTAL_UNDER_SEC or not ph:
+        return None
+    candidates = []
+    for i, p in enumerate(ph):
+        text = " ".join(_subs_in_range(segs, p["start"], p["end"])).strip()
+        if not text:
+            continue
+        has_hook = any(p["start"] <= t <= p["end"] for t in strong_hook_ts)
+        candidates.append({"idx": i, "start": p["start"], "end": p["end"],
+                            "dur": p["dur_sec"], "semantic": p["semantic"],
+                            "text": text, "strong_hook": has_hook})
+    if not candidates:
+        return None
+
+    def _fallback(reason):
+        hooked = [c for c in candidates if c["strong_hook"]]
+        long_enough = [c for c in candidates if c["dur"] >= SHORT_MIN_SEC]
+        pick = (hooked or long_enough or candidates)[0]
+        print(f"[short] fallback ({reason}): fase {pick['idx']} ({pick['semantic']}, {pick['dur']}dtk)",
+              file=sys.stderr)
+        return dict(pick, reason=f"fallback: {reason}")
+
+    picked = None
+    try:
+        api_key, model = gemini_common.load_key()
+        listing = "\n".join(
+            f"{c['idx']}. [{c['dur']:.0f}dtk, {c['semantic']}" + (", strong-hook" if c["strong_hook"] else "") +
+            f"] {c['text'][:400]}"
+            for c in candidates
+        )
+        prompt = (
+            "Kamu editor video short-form. Berikut daftar segmen (fase) dari 1 video, "
+            "tiap baris diawali indeks. Pilih SATU indeks paling menarik/bikin penasaran "
+            "utk dijadikan teaser berdiri-sendiri (<90 detik) yang mendorong penonton "
+            "menonton video lengkapnya -- segmen WAJIB bisa dipahami TANPA konteks "
+            "sebelumnya (unit pikiran utuh, bukan potongan kalimat di tengah). "
+            "Balas HANYA JSON {\"phase_index\": <int>, \"reason\": \"<alasan singkat>\"}, tanpa teks lain.\n\n"
+            + listing
+        )
+        raw = gemini_common.generate(prompt, api_key, model, json_mode=True)
+        cand = json.loads(raw)
+        idx = cand.get("phase_index") if isinstance(cand, dict) else None
+        match = next((c for c in candidates if c["idx"] == idx), None)
+        picked = dict(match, reason=(cand.get("reason") or "").strip()) if match else _fallback(
+            f"indeks balasan {idx!r} tak valid")
+    except Exception as e:
+        print(f"[short] Gemini gagal ({e!r}) -- pakai fallback.", file=sys.stderr)
+        picked = _fallback(repr(e))
+
+    start, end = picked["start"], picked["end"]
+    pos = next((n for n, c in enumerate(candidates) if c["idx"] == picked["idx"]), None)
+    if end - start < SHORT_MIN_SEC and pos is not None and pos + 1 < len(candidates):
+        nxt = candidates[pos + 1]
+        if nxt["start"] <= end + 1:  # bersebelahan, bukan lompat jauh ke fase tak terkait
+            end = nxt["end"]
+    if end - start > SHORT_MAX_SEC:
+        limit = start + SHORT_MAX_SEC
+        boundary = [s.get("end", 0) for s in segs if start < (s.get("end", 0) or 0) <= limit]
+        end = max(boundary) if boundary else limit
+    if end - start < 5:
+        print(f"[short] jendela akhir ({end-start:.1f}dtk) terlalu pendek, short dibatalkan.", file=sys.stderr)
+        return None
+    return {"start": round(start, 2), "end": round(end, 2), "phase_index": picked["idx"],
+            "semantic": picked["semantic"], "reason": picked["reason"]}
+
+
+def build_short_ir(d, scenes, segs, window):
+    """IR turunan utk short: scene_analysis+subtitle_segments dipotong ke
+    window lalu DI-RETIME ke 0, + 1 baris CTA sintetis di akhir .srt. width/
+    height DIPAKSA 1080x1920 (vertikal WAJIB, keputusan 21/12) -- komposisi
+    Remotion "ExplainerFromSpec" baca width/height dari props via
+    calculateMetadata(), jadi field ini SAJA sudah cukup, nol kode render baru."""
+    t0, t1 = window["start"], window["end"]
+
+    def _clip_retime(items):
+        out = []
+        for it in items:
+            s0, s1 = it.get("start", 0) or 0, it.get("end", 0) or 0
+            if s1 <= t0 or s0 >= t1:
+                continue
+            new = dict(it)
+            new["start"] = round(max(s0, t0) - t0, 2)
+            new["end"] = round(min(s1, t1) - t0, 2)
+            out.append(new)
+        return out
+
+    scenes_short = _clip_retime(scenes)
+    segs_short = _clip_retime(segs)
+    last_end = segs_short[-1]["end"] if segs_short else round(t1 - t0, 2)
+    cta_start = round(last_end + SHORT_CTA_GAP_SEC, 2)
+    cta_end = round(cta_start + SHORT_CTA_DUR_SEC, 2)
+    segs_short.append({"start": cta_start, "end": cta_end, "text": SHORT_CTA_TEXT})
+
+    d_short = dict(d)
+    d_short["width"] = 1080
+    d_short["height"] = 1920
+    d_short["aspect_ratio"] = "9:16"
+    d_short["duration_sec"] = cta_end  # TERMASUK hold CTA -- lihat ir_to_remotion.py
+    # (pakai duration_sec ini sbg total_frames render, BUKAN end scene terakhir --
+    # kalau tidak, render short akan terpotong SEBELUM caption CTA sempat tampil).
+    d_short["scene_analysis"] = scenes_short
+    d_short["subtitle_segments"] = segs_short
+    d_short["short_of"] = {
+        "source_start_sec": t0, "source_end_sec": t1,
+        "phase_index": window["phase_index"], "semantic": window["semantic"],
+        "reason": window["reason"], "cta_text": SHORT_CTA_TEXT,
+        "cta_hold_sec": round(cta_end - last_end, 2),
+    }
+    return d_short, scenes_short, segs_short
+
 
 def fmt_ts(t):  # detik -> SRT "HH:MM:SS,mmm"
     if t < 0: t = 0
@@ -493,6 +647,9 @@ def main():
     ap.add_argument("ir"); ap.add_argument("--out"); ap.add_argument("--min-phase-sec", type=float, default=6.0)
     ap.add_argument("--no-gemini-rewrite", action="store_true",
                      help="lewati rewrite Gemini, pakai teks whisper asli (debug/uji cepat)")
+    ap.add_argument("--no-short", action="store_true",
+                     help="lewati pembuatan short <90dtk (job-<id>-short.*) -- debug/uji cepat, atau "
+                          "video yg memang tak perlu versi short")
     ap.add_argument("--rescore-video-path", default=None,
                      help="path video DI .50 (/data/input/job-N.ext) -- kalau diisi, scene yg subtitle "
                           "overlap-nya BERUBAH stlh rewrite Gemini di-rescore ulang CLIP thd teks BARU "
@@ -565,6 +722,42 @@ def main():
         except Exception as e:
             print(f"[gemini] gagal tulis balik {a.ir} dgn teks rewrite ({e}) -- "
                   f"ir_to_remotion.py akan tetap pakai teks asli.", file=sys.stderr)
+
+    bp, ph = build_vn_outputs(d, scenes, segs, base, a.min_phase_sec, os.path.basename(a.ir))
+
+    # ✅2026-12-21: short <90dtk, SAMA jalur dgn video utama (wajib edit manual
+    # VN + handoff zip + render input_remotion.html) -- diperlakukan sbg "job
+    # sibling" id `<job>-short` di tahap hilir (orchestrator.py yg akan
+    # memanggil ir_to_remotion.py/package_remotion_handoff.py sekali lagi utk
+    # id itu, nol kode baru perlu di script lain -- lihat build_short_ir()).
+    if segs and scenes and not a.no_short:
+        total_dur = sum(dur_of(s) for s in scenes)
+        strong_hook_ts = [s.get("start", 0) or 0 for s in scenes if s.get("hook_strength") == "strong_hook"]
+        window = pick_short_window(segs, ph, strong_hook_ts, total_dur)
+        if window:
+            d_short, scenes_short, segs_short = build_short_ir(d, scenes, segs, window)
+            short_base = base + "-short"
+            try:
+                json.dump(d_short, open(short_base + ".ir.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            except Exception as e:
+                print(f"[short] gagal tulis {short_base}.ir.json ({e}) -- short dibatalkan.", file=sys.stderr)
+            else:
+                build_vn_outputs(d_short, scenes_short, segs_short, short_base, a.min_phase_sec,
+                                  os.path.basename(a.ir))
+                print(f"SHORT: {window['start']}s-{window['end']}s (fase {window['phase_index']}, "
+                      f"'{window['semantic']}', alasan: {window['reason']}) -> {short_base}.* "
+                      f"(+ {short_base}.ir.json utk ir_to_remotion.py)")
+        else:
+            print("SHORT: dilewati (video sumber <=90dtk, atau nol kandidat fase valid).")
+
+
+def build_vn_outputs(d, scenes, segs, base, min_phase_sec, ir_basename):
+    """Tulis 6 berkas (.srt/.vn-blueprint.json/.cutlist.txt/.segments.json/
+    .vn-recipe.md/.story-script.md) utk SATU video (scenes+segs+metadata d).
+    Dipanggil main() 1x utk video utama, 1x lagi (base+'-short', d/scenes/segs
+    hasil potong+retime dari build_short_ir()) kalau short-window ketemu --
+    LOGIKA SAMA PERSIS, nol cabang if/else berbeda antara main/short (short
+    memang 'video penuh' versi pendek, bukan kasus spesial)."""
     durs   = [dur_of(s) for s in scenes]
     total  = sum(durs)
     ratio_lab, ratio_known = ratio_from_ir(d)
@@ -574,7 +767,7 @@ def main():
     strong = [round(s.get("start", 0), 1) for s in scenes if s.get("hook_strength") == "strong_hook"]
     med = sorted(durs)[len(durs)//2] if durs else 0
     ss = d.get("subtitle_style") or {}
-    ph = phases(scenes, a.min_phase_sec)
+    ph = phases(scenes, min_phase_sec)
     # titik-cut = batas antar-scene (start scene ke-2 dst) = tempat split di VN
     cut_points = [round(s.get("start", 0), 2) for s in scenes if (s.get("start", 0) or 0) > 0.05]
     # momen zoom (analyzer >=734c838 pisah zoom_in/zoom_out; IR lama = "zoom" tanpa arah)
@@ -666,7 +859,7 @@ def main():
 
     # recipe markdown (langkah VN + storyboard)
     r = []
-    r.append(f"# Cetak-biru reproduksi VN — {os.path.basename(a.ir)}\n")
+    r.append(f"# Cetak-biru reproduksi VN — {ir_basename}\n")
     r.append(f"Target: **fidelity struktural** (kerangka), bukan pixel-identik. "
              f"Durasi {bp['format']['duration_mmss']} ({bp['format']['duration_sec']}s), "
              f"{'LONG-FORM' if bp['format']['long_form'] else 'short-form'}.\n")
@@ -719,6 +912,16 @@ def main():
         r.append(f"| {i} | {p['start']}s | {p['dur_sec']}s | {p['n_cuts']} | {p['avg_cut_sec']}s | "
                  f"{p['semantic']} | {p['emotion']} | {'/'.join(p['camera'].keys())} |")
     r.append(f"\n_{len(ph)} fase. Sinyal semantic/emotion dari CLIP zero-shot = ARAH, bukan kebenaran mutlak._\n")
+    if d.get("short_of"):
+        so = d["short_of"]
+        r.append(f"\n## Catatan SHORT (potongan dari video sumber)\n")
+        r.append(f"Short ini = potongan {so['source_start_sec']}s–{so['source_end_sec']}s dari video sumber "
+                 f"(fase '{so['semantic']}', alasan Gemini: {so['reason']}). Setelah scene terakhir di atas, "
+                 f"**tahan frame terakhir / extend b-roll ~{so['cta_hold_sec']:.1f} detik** utk caption CTA "
+                 f"penutup (\"{so['cta_text']}\") -- sudah ada di `.srt` ini TAPI di LUAR storyboard scene "
+                 f"(nol footage asli utk durasi itu, sengaja). **WAJIB render vertikal 9:16** (lihat "
+                 f"`source.aspect_ratio` di `.vn-blueprint.json`, sudah {ratio_lab}) utk lolos klasifikasi "
+                 f"YouTube Shorts/FB Reels, BUKAN landscape seperti video utama.\n")
     open(base + ".vn-recipe.md", "w").write("\n".join(r))
 
     # alur cerita naratif (OTOMATIS tiap analisa — lihat build_story_script)
@@ -726,7 +929,7 @@ def main():
     open(base + ".story-script.md", "w").write(story)
 
     # ringkasan stdout
-    print(f"IR: {os.path.basename(a.ir)}  |  durasi {bp['format']['duration_mmss']}  |  rasio {ratio_lab}")
+    print(f"IR: {ir_basename}  |  durasi {bp['format']['duration_mmss']}  |  rasio {ratio_lab}  |  base={os.path.basename(base)}")
     print(f"pacing: {bp['pacing']['n_scenes']} scene, {bp['pacing']['cuts']} cut/{bp['pacing']['fades']} fade, "
           f"median {bp['pacing']['median_cut_sec']}s ({bp['pacing']['style']})")
     print(f"beat: bpm {bp['beat']['bpm']}, {int(bp['beat']['on_beat_ratio']*100)}% on-beat")
@@ -734,6 +937,8 @@ def main():
     print(f"hook: buka '{bp['hook']['opening_semantic']}', {bp['hook']['strong_hook_count']} strong-hook")
     print(f"fase storyboard: {len(ph)}")
     print(f"tulis: {base}.srt , {base}.vn-blueprint.json , {base}.vn-recipe.md , {base}.story-script.md")
+    return bp, ph
+
 
 if __name__ == "__main__":
     main()

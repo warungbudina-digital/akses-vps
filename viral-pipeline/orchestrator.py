@@ -32,7 +32,7 @@ Prasyarat runtime: user aktifkan .50 + analyzer healthy (bring-up-analyzer.sh);
 DB-VPS reachable; cookies+yt-dlp+deno di DB-VPS ~/viral-pipeline/.
 Env: MAX_JOBS=N (0=kuras semua, default 0).
 """
-import subprocess, json, sys, os, shlex, re
+import subprocess, json, sys, os, shlex, re, time
 import urllib.request, urllib.error
 
 DBVPS       = "db-vps"                    # host alias ssh (akses-vps -> DB-VPS)
@@ -112,6 +112,12 @@ RAW_MIN_DISK_MB = 500  # lindungi disk hub (pernah 93% penuh, lihat social-trend
 # RN7/4b-realign -- cuma panggil HTTP spt inputsrt.html tanpa jeda revisi).
 TTS_API_BASE = "http://172.19.0.1:8101"
 DASHBOARD_TOKEN_FILE = os.path.expanduser("~/.config/viral-dashboard/credentials.env")
+# ✅2026-12-21: tts_api.py cuma proses 1 job SEKALIGUS (_busy lock GLOBAL di situ)
+# -- short selalu dicoba SETELAH main, jadi hampir pasti 409 "sedang diproses"
+# kalau langsung dicoba. Retry dgn jeda (bukan nyerah di percobaan pertama)
+# supaya short TETAP dapat giliran otomatis begitu main selesai.
+AUTO_TTS_SHORT_BUSY_WAIT_SEC = 20
+AUTO_TTS_SHORT_BUSY_RETRIES = 15  # 15*20dtk = anggaran tunggu ~5 menit
 
 def sh(args, inp=None, timeout=None):
     return subprocess.run(args, input=inp, capture_output=True, text=True, timeout=timeout)
@@ -215,10 +221,36 @@ def fail_job(job, err):
                f"Error terakhir: {err[:300]}")
 
 def download(job):
+    jid, url = job["id"], job["url"]
+    # ✅2026-12-21 (permintaan user): upload lokal lewat dashboard_api.py
+    # (/api/upload/chunk+complete) -- file sudah mendarat di DB-VPS sbg
+    # work/upload-<session>.ext SEBELUM job ini sempat di-claim (finalize_upload()
+    # jalan SEBELUM insert DB), jadi di sini TINGGAL hardlink ke konvensi
+    # job-{jid}.ext yg dipakai SELURUH fungsi hilir (fetch_title/stream_to_c50/
+    # split_and_push_raw/cleanup -- nol satu pun perlu tahu soal "upload").
+    # HARDLINK (bukan copy/move) SENGAJA: cleanup() hapus work/job-{jid}.* di
+    # TIAP kegagalan (pola retry utk job URL biasa = download ulang gratis) --
+    # kalau upload di-rename/copy abis lalu dihapus pas gagal, file ASLINYA
+    # (satu-satunya salinan!) ikut lenyap, retry jadi mustahil selamanya.
+    if job["platform"] == "upload":
+        session = url[len("upload://"):] if url.startswith("upload://") else ""
+        if not session:
+            return None, f"url upload tak valid: {url!r}"
+        cmd = (f"cd {DBVPS_TOOLS} && mkdir -p work && "
+               f"src=$(ls work/upload-{shlex.quote(session)}.* 2>/dev/null | grep -v '\\.info\\.json$' | "
+               f"grep -v '\\.meta$' | grep -v '\\.part$' | head -1); "
+               f'[ -n "$src" ] || exit 7; '
+               f'ext="${{src##*.}}"; '
+               f"ln -f \"$src\" work/job-{jid}.$ext && "
+               f"{{ ln -f work/upload-{shlex.quote(session)}.info.json work/job-{jid}.info.json 2>/dev/null || true; }} && "
+               f"echo work/job-{jid}.$ext")
+        r = ssh_db(cmd, timeout=30)
+        if r.returncode != 0 or not r.stdout.strip():
+            return None, f"upload tak ketemu di DB-VPS (session={session}, exit={r.returncode})"
+        return r.stdout.strip().splitlines()[-1], None
     cookie = COOKIES.get(job["platform"])
     if not cookie:
         return None, f"platform tak didukung: {job['platform']}"
-    jid, url = job["id"], job["url"]
     # --write-info-json (2026-10-17): sidecar job-<id>.info.json berisi 'title'
     # asli -- dipakai nama file raw-footage Gdrive (fetch_title()). Filter file
     # hasil WAJIB buang .info.json juga (bukan cuma .log), krn urut alfabet
@@ -399,6 +431,20 @@ def build_remotion_props(job, outdir):
         return
     log(f"  remotion-props tersimpan: {base}.remotion-props.json")
 
+    # ✅2026-12-21: short <90dtk (job-{jid}-short.ir.json, lihat ir_to_vn.py
+    # pick_short_window()) -- SAMA jalur, cuma basename beda, jadi props
+    # vertikal (width/height dipaksa 1080x1920 di ir_to_vn.py) ikut terbentuk
+    # di outdir yg sama. Best-effort PENUH -- nol short utk job ini = nol-nya
+    # ir.json, dilewati senyap, TAK PERNAH gagalkan job.
+    short_base = os.path.join(outdir, f"job-{jid}-short")
+    if os.path.isfile(short_base + ".ir.json"):
+        r2 = sh_safe(["python3", IR_TO_REMOTION, short_base + ".ir.json", "--out", short_base], timeout=60)
+        if r2.returncode != 0:
+            log(f"  (ir_to_remotion.py gagal utk short job {jid}, dilewati):",
+                (r2.stderr or r2.stdout or "").strip()[:250])
+        else:
+            log(f"  remotion-props SHORT tersimpan: {short_base}.remotion-props.json")
+
 def build_remotion_handoff(job, outdir):
     """(2026-11-30) Sibling build_remotion_props() -- bungkus outdir INI (+
     copy repo remotion-gha-test terbaru dari ~/akses-vps/backup/, + house-style
@@ -477,10 +523,53 @@ def push_reproduction_template(job, outdir):
                            capture_output=True, text=True, timeout=180)
         if r.returncode == 0:
             log(f"  raw-template -> {remote}")
+            _cleanup_stale_remote_zips(jid, outdir, remote)
         else:
             log("  (raw-template: rclone copy gagal):", (r.stderr or r.stdout or "").strip()[:200])
     except Exception as e:
         log("  (raw-template: exception, dilewati):", repr(e)[:200])
+
+
+def _cleanup_stale_remote_zips(jid, outdir, remote):
+    """(2026-12-19, permintaan user) Hapus ZIP handoff LAMA di Gdrive raw-template/
+    stlh rebuild (TTS/narration_realign/dll) -- rclone copy di atas ADDITIVE ONLY,
+    jadi ZIP basi numpuk selamanya di Gdrive (dan ikut ke RN7 via rn7-template-sync.sh)
+    kalau tak dibersihkan eksplisit di sini. SENGAJA tak pakai `rclone sync` utk
+    seluruh folder (itu akan ikut menghapus PROMPT-UNTUK-CLAUDE-LAIN.txt yg diupload
+    terpisah manual, bukan dari outdir ini) -- cuma file job-<id>-remotion-handoff-*.zip
+    yg disentuh. local_zips harus PERSIS 1 (hasil package_remotion_handoff.py barusan)
+    sebelum berani hapus apa pun remote; kalau 0/>1, jangan tebak, biarkan manual."""
+    try:
+        local_zips = [n for n in os.listdir(outdir)
+                      if n.startswith(f"job-{jid}-remotion-handoff-") and n.endswith(".zip")]
+        if len(local_zips) != 1:
+            return
+        keep = local_zips[0]
+        r = subprocess.run(["rclone", "lsf", remote, "--include", f"job-{jid}-remotion-handoff-*.zip"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return
+        # (2026-12-19) JANGAN percaya `--include` rclone sendirian -- diuji NYATA
+        # ikut meloloskan entry folder (mis. "tts/") yg sama sekali tak match pola
+        # ke stdout. Filter ULANG di Python: tolak apa pun yg bukan PERSIS pola
+        # nama file ZIP job ini (prefix+suffix exact, bukan cuma "beda dari keep"),
+        # dan tolak apa pun yg berakhir "/" (penanda direktori rclone lsf).
+        prefix, suffix = f"job-{jid}-remotion-handoff-", ".zip"
+        for name in r.stdout.splitlines():
+            name = name.strip()
+            if not name or name == keep or name.endswith("/"):
+                continue
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            dr = subprocess.run(["rclone", "deletefile", remote + name],
+                               capture_output=True, text=True, timeout=60)
+            if dr.returncode == 0:
+                log(f"  raw-template: ZIP basi dihapus -> {remote}{name}")
+            else:
+                log(f"  (raw-template: gagal hapus ZIP basi {name}):",
+                    (dr.stderr or dr.stdout or "").strip()[:150])
+    except Exception as e:
+        log("  (raw-template: cleanup ZIP lama gagal, dilewati):", repr(e)[:200])
 
 
 def _load_dashboard_token():
@@ -507,23 +596,23 @@ def trigger_auto_tts(job, outdir):
     re-push ke raw-template/) begitu generate sukses -- lihat _run_generate()
     di tts_api.py, TAK diduplikasi di sini.
 
+    (2026-12-21, permintaan user) SEKARANG juga memicu narasi utk SHORT
+    (job-{jid}-short.srt, lihat ir_to_vn.py pick_short_window()) kalau ada --
+    dipanggil sbg job id sibling `{jid}-short`, SAMA PERSIS konvensi
+    tts_api.py/remotion_api.py/narration_realign.py (ketiganya sudah
+    digeneralisasi 21/12 spy "<id>-short" nest ke folder job UTAMA, bukan
+    folder terpisah yg tak pernah ada). Short BARU dicoba SETELAH main --
+    tts_api.py cuma proses 1 job sekaligus (_busy lock GLOBAL), jadi tanpa
+    retry short HAMPIR PASTI langsung 409 "sedang diproses" begitu dicoba.
+
     Best-effort PENUH sama pola best-effort lain di file ini: gagal/sibuk
     (409, tts_api lagi proses job lain) di sini TAK PERNAH menggagalkan job
     analisa -- user masih bisa generate manual via inputsrt.html kalau
     auto-trigger ini dilewati."""
     jid = job["id"]
-    srt_path = os.path.join(outdir, f"job-{jid}.srt")
-    if not os.path.isfile(srt_path):
-        log(f"  (auto-tts: {srt_path} tak ada, dilewati)")
-        return
     token = _load_dashboard_token()
     if not token:
         log(f"  (auto-tts: DASHBOARD_TOKEN tak ketemu di {DASHBOARD_TOKEN_FILE}, dilewati)")
-        return
-    try:
-        raw_text = open(srt_path, encoding="utf-8").read()
-    except Exception as e:
-        log(f"  (auto-tts: gagal baca {srt_path}, dilewati):", repr(e)[:150])
         return
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
@@ -533,30 +622,52 @@ def trigger_auto_tts(job, outdir):
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())
 
-    try:
-        prev = _post("/api/tts/preview", {"raw_text": raw_text})
-    except Exception as e:
-        log(f"  (auto-tts: preview gagal, dilewati):", repr(e)[:200])
-        return
-    cleaned = prev.get("cleaned_text")
-    if not prev.get("ok") or not cleaned:
-        log(f"  (auto-tts: preview tak OK/teks kosong, dilewati):", str(prev)[:200])
-        return
-    for w in prev.get("warnings", []):
-        log(f"  auto-tts warning: {w}")
+    def _run(tts_jid, srt_path, busy_retries=0):
+        if not os.path.isfile(srt_path):
+            log(f"  (auto-tts {tts_jid}: {srt_path} tak ada, dilewati)")
+            return
+        try:
+            raw_text = open(srt_path, encoding="utf-8").read()
+        except Exception as e:
+            log(f"  (auto-tts {tts_jid}: gagal baca {srt_path}, dilewati):", repr(e)[:150])
+            return
+        try:
+            prev = _post("/api/tts/preview", {"raw_text": raw_text})
+        except Exception as e:
+            log(f"  (auto-tts {tts_jid}: preview gagal, dilewati):", repr(e)[:200])
+            return
+        cleaned = prev.get("cleaned_text")
+        if not prev.get("ok") or not cleaned:
+            log(f"  (auto-tts {tts_jid}: preview tak OK/teks kosong, dilewati):", str(prev)[:200])
+            return
+        for w in prev.get("warnings", []):
+            log(f"  auto-tts {tts_jid} warning: {w}")
 
-    try:
-        gen = _post(f"/api/tts/jobs/{jid}/generate", {"text": cleaned})
-        log(f"  auto-tts: generate dipicu ({len(cleaned)} char, est ${prev.get('est_cost_usd')}):",
-            str(gen)[:150])
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:200]
-        if e.code == 409:
-            log(f"  (auto-tts: tts_api sibuk job lain, dilewati -- bisa generate manual via inputsrt.html):", body)
-        else:
-            log(f"  (auto-tts: generate gagal HTTP {e.code}, dilewati):", body)
-    except Exception as e:
-        log(f"  (auto-tts: generate gagal, dilewati):", repr(e)[:200])
+        for attempt in range(busy_retries + 1):
+            try:
+                gen = _post(f"/api/tts/jobs/{tts_jid}/generate", {"text": cleaned})
+                log(f"  auto-tts {tts_jid}: generate dipicu ({len(cleaned)} char, est ${prev.get('est_cost_usd')}):",
+                    str(gen)[:150])
+                return
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")[:200]
+                if e.code == 409 and attempt < busy_retries:
+                    log(f"  (auto-tts {tts_jid}: tts_api sibuk, tunggu {AUTO_TTS_SHORT_BUSY_WAIT_SEC}dtk "
+                        f"lalu coba lagi [{attempt+1}/{busy_retries}]):", body)
+                    time.sleep(AUTO_TTS_SHORT_BUSY_WAIT_SEC)
+                    continue
+                if e.code == 409:
+                    log(f"  (auto-tts {tts_jid}: tts_api masih sibuk setelah retry, dilewati -- "
+                        f"bisa generate manual via inputsrt.html):", body)
+                else:
+                    log(f"  (auto-tts {tts_jid}: generate gagal HTTP {e.code}, dilewati):", body)
+                return
+            except Exception as e:
+                log(f"  (auto-tts {tts_jid}: generate gagal, dilewati):", repr(e)[:200])
+                return
+
+    _run(jid, os.path.join(outdir, f"job-{jid}.srt"))
+    _run(f"{jid}-short", os.path.join(outdir, f"job-{jid}-short.srt"), busy_retries=AUTO_TTS_SHORT_BUSY_RETRIES)
 
 
 def _last_line(r):

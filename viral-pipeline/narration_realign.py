@@ -96,7 +96,13 @@ def log(*a):
 
 
 def _job_dir(nid):
-    return os.path.join(REPRO_DIR, f"job-{nid}")
+    # ✅2026-12-21: sama persis fix remotion_api.py/tts_api.py -- nid "<id>-short"
+    # nest ke folder job UTAMA (reproductions/job-<id>/), BUKAN top-level
+    # terpisah job-<id>-short/. File di dalamnya (status/mp4/zip) TETAP pakai
+    # nid PENUH (job-<id>-short.xxx) lewat fungsi path lain di bawah -- cuma
+    # folder induknya yg digeneralisasi di sini.
+    base = nid[:-len("-short")] if nid.endswith("-short") else nid
+    return os.path.join(REPRO_DIR, f"job-{base}")
 
 
 def _status_path(nid):
@@ -252,6 +258,49 @@ def rescale_entries(entries, ratio, total_frames_new):
     return out
 
 
+def _cleanup_stale_remote_zips(nid, jdir, remote):
+    """(2026-12-19, permintaan user) Hapus ZIP handoff LAMA di Gdrive raw-template/
+    stlh rebuild di sini -- rclone copy di atas ADDITIVE ONLY, jadi ZIP basi numpuk
+    selamanya (dan ikut ke RN7 via rn7-template-sync.sh) kalau tak dibersihkan
+    eksplisit. SENGAJA tak pakai `rclone sync` utk seluruh folder (itu akan ikut
+    menghapus PROMPT-UNTUK-CLAUDE-LAIN.txt yg diupload terpisah manual, bukan dari
+    jdir ini) -- cuma file job-<id>-remotion-handoff-*.zip yg disentuh. `nid` di sini
+    BARE id (mis. "19", BUKAN "job-19" spt variabel `jid` di fungsi lain modul ini) --
+    cocok dgn pola nama ZIP dari package_remotion_handoff.py. Sibling persis
+    _cleanup_stale_remote_zips() di orchestrator.py (duplikasi sengaja, dua proses
+    terpisah, lihat docstring modul ini)."""
+    try:
+        local_zips = [n for n in os.listdir(jdir)
+                      if n.startswith(f"job-{nid}-remotion-handoff-") and n.endswith(".zip")]
+        if len(local_zips) != 1:
+            return
+        keep = local_zips[0]
+        r = subprocess.run(["rclone", "lsf", remote, "--include", f"job-{nid}-remotion-handoff-*.zip"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return
+        # (2026-12-19) JANGAN percaya `--include` rclone sendirian -- diuji NYATA
+        # ikut meloloskan entry folder (mis. "tts/") yg sama sekali tak match pola
+        # ke stdout. Filter ULANG di Python: tolak apa pun yg bukan PERSIS pola
+        # nama file ZIP job ini (prefix+suffix exact, bukan cuma "beda dari keep"),
+        # dan tolak apa pun yg berakhir "/" (penanda direktori rclone lsf).
+        prefix, suffix = f"job-{nid}-remotion-handoff-", ".zip"
+        for name in r.stdout.splitlines():
+            name = name.strip()
+            if not name or name == keep or name.endswith("/"):
+                continue
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            dr = subprocess.run(["rclone", "deletefile", remote + name],
+                               capture_output=True, text=True, timeout=60)
+            if dr.returncode == 0:
+                log(f"  raw-template: ZIP basi dihapus -> {remote}{name}")
+            else:
+                log(f"  (raw-template: gagal hapus ZIP basi {name}): {(dr.stderr or dr.stdout or '').strip()[:150]}")
+    except Exception as e:
+        log(f"  (raw-template: cleanup ZIP lama gagal, dilewati): {e!r}"[:250])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("job_id", help="mis. 'job-20' atau '20'")
@@ -259,6 +308,8 @@ def main():
     nid = re.sub(r"^job-", "", a.job_id)
     jid = f"job-{nid}"
     jdir = _job_dir(nid)
+    # dipakai cuma utk tujuan rclone raw-template/ di bawah -- lihat komentar di situ.
+    repro_base_id = nid[:-len("-short")] if nid.endswith("-short") else nid
 
     mp3_path = os.path.join(jdir, "tts", f"{jid}-narration-gemini.mp3")
     truth_path = os.path.join(jdir, "tts", f"{jid}.narration.txt")
@@ -385,11 +436,18 @@ def main():
     else:
         log(f"  handoff ZIP: {(r.stdout or '').strip().splitlines()[-1][:150] if r.stdout else '(ok)'}")
 
+    # ✅2026-12-21: utk nid "<id>-short", jdir SUDAH folder job UTAMA (lihat fix
+    # _job_dir() di atas) -- remote raw-template/ TUJUAN harus folder UTAMA yg
+    # SAMA (push_reproduction_template() orchestrator.py sudah pakai nama ini),
+    # BUKAN "job-<id>-short/" (itu bikin isi job-<id>/ ter-duplikat ke folder
+    # Gdrive baru yg salah nama tiap kali narasi short di-realign).
+    remote = f"{GFOOTAGE_TEMPLATE_ROOT}job-{repro_base_id}/"
     try:
-        rr = subprocess.run(["rclone", "copy", jdir, f"{GFOOTAGE_TEMPLATE_ROOT}{jid}/"],
+        rr = subprocess.run(["rclone", "copy", jdir, remote],
                             capture_output=True, text=True, timeout=180)
         if rr.returncode == 0:
-            log(f"  raw-template -> {GFOOTAGE_TEMPLATE_ROOT}{jid}/")
+            log(f"  raw-template -> {remote}")
+            _cleanup_stale_remote_zips(nid, jdir, remote)
         else:
             log(f"  (raw-template sync gagal): {(rr.stderr or rr.stdout or '').strip()[:200]}")
     except Exception as e:

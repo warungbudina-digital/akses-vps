@@ -223,6 +223,37 @@ dari yang disediakan di `sfx/`. Kalau kategori yang kamu perlukan tak ada di
 `sfx/`, sebutkan di ringkasanmu (jangan buat file sendiri sbg gantinya).
 """
 
+BRIEFING_SHORT_SECTION = """
+## 11. Short <90 detik (job-data/job-{job_id}-short.*) -- komposisi TERPISAH, WAJIB vertikal 9:16
+
+**Catatan render:** video utama dan short ini akan DIPICU RENDER TERPISAH lewat
+input_remotion.html, 2x total -- 1x dgn job id `{job_id}` (props+scenespec video
+utama §1-9), 1x LAGI dgn job id `{job_id}-short` (props+scenespec short ini).
+BUKAN 1x render gabungan. Makanya scene-spec short ini WAJIB berdiri sendiri
+sepenuhnya (durasi/caption/frame tercakup penuh) -- tak ada fallback ke video
+utama saat render short dipicu.
+
+Selain video utama di atas, job ini PUNYA versi "short": potongan <90 detik
+dari bagian paling menarik video sumber, utk YouTube Shorts/FB Reels. Ini
+`ExplainerFromSpec` yang SAMA (template/registry §2 identik), TAPI INSTANCE
+TERPISAH dengan data sendiri -- JANGAN campur dengan scene-spec video utama:
+- **`job-data/job-{job_id}-short.remotion-props.json.RAW-STRUCTURAL-ONLY`** --
+  `width=1080 height=1920` (VERTIKAL, bukan landscape seperti video utama di
+  atas). `total_frames` SUDAH termasuk beberapa detik "hold" di akhir untuk
+  caption CTA penutup ("Untuk video lengkapnya, kunjungi channel ini") yang
+  ADA di `captions[]` tapi frame terakhirnya TIDAK otomatis ditutup scene
+  manapun -- kamu **WAJIB** beri scene (boleh reuse template apa pun yang
+  masuk akal, misalnya scene penutup sederhana) yang menutup rentang frame
+  itu, supaya CTA tidak tampil di atas layar kosong/caption-only polos.
+- Scene-spec: {short_scenespec_status}
+- **Disarankan KERAS** reuse `palette`/`characters[]` dari `job-data/job-{job_id}.scenespec.json`
+  video utama (§8) kalau sudah ada -- short ini potongan dari video yang
+  SAMA, konsistensi visual penting, bukan video berdiri sendiri.
+
+### Yang DIMINTA untuk short job ini
+{short_ask_text}
+"""
+
 
 def sh(cmd, **kw):
     return subprocess.run(cmd, check=True, text=True, capture_output=True, **kw)
@@ -256,7 +287,15 @@ def main():
                      "supaya ikut ter-push ke raw-template oleh push_reproduction_template()")
     args = ap.parse_args()
     job = args.job_id
-    repro_dir = REPRO_BASE / f"job-{job}"
+    # ✅2026-12-21: sama persis fix remotion_api.py/tts_api.py/narration_realign.py
+    # -- job_id "<id>-short" (dipanggil narration_realign.py sendiri stlh narasi
+    # short selesai, lihat HANDOFF_SCRIPT di situ) TAK dapat folder repro
+    # terpisah; file-nya (job-<id>-short.*) ada DI DALAM folder job utama.
+    # Variabel `job` sendiri TETAP dipakai apa adanya (jadi "26-short") di
+    # SELURUH kode di bawah sbg prefix nama file -- cuma folder induknya saja
+    # yg di-strip di sini.
+    repro_base_id = job[:-len("-short")] if job.endswith("-short") else job
+    repro_dir = REPRO_BASE / f"job-{repro_base_id}"
     if not repro_dir.is_dir():
         sys.exit(f"ERROR: folder job tak ketemu: {repro_dir}")
 
@@ -325,6 +364,34 @@ def main():
     ]
     copied_analysis = [f for f in analysis_files if copy_if_exists(repro_dir / f, work / "analysis" / f)]
 
+    # 3b. job-data+analysis utk SHORT (job-{job}-short.*, lihat ir_to_vn.py
+    # pick_short_window()/build_short_ir()) -- mirror PERSIS blok di atas,
+    # tapi opsional total: kebanyakan job tak (lagi) punya short (Gemini bisa
+    # return None, atau video sumber <=90dtk) -- has_short=False berarti
+    # §11 BRIEFING dilewati sepenuhnya, ZIP tetap valid spt sebelum fitur ini.
+    short_job = f"{job}-short"
+    has_short = (repro_dir / f"job-{short_job}.ir.json").is_file()
+    has_scenespec_short = False
+    scenespec_short_obj = None
+    copied_analysis_short = []
+    if has_short:
+        copy_if_exists(
+            repro_dir / f"job-{short_job}.remotion-props.json",
+            work / "job-data" / f"job-{short_job}.remotion-props.json.RAW-STRUCTURAL-ONLY",
+        )
+        scenespec_short_src = repro_dir / f"job-{short_job}.scenespec.json"
+        has_scenespec_short = copy_if_exists(scenespec_short_src, work / "job-data" / f"job-{short_job}.scenespec.json")
+        if has_scenespec_short:
+            try:
+                scenespec_short_obj = json.loads(scenespec_short_src.read_text())
+            except Exception:
+                scenespec_short_obj = None
+        analysis_files_short = [
+            f"job-{short_job}.ir.json", f"job-{short_job}.srt", f"job-{short_job}.segments.json",
+            f"job-{short_job}.story-script.md", f"job-{short_job}.cutlist.txt",
+        ]
+        copied_analysis_short = [f for f in analysis_files_short if copy_if_exists(repro_dir / f, work / "analysis" / f)]
+
     # 4. house-style.md
     (work / "house-style.md").write_text(HOUSE_STYLE_MD)
 
@@ -335,41 +402,47 @@ def main():
     # SFX tetap otomatis ditempel di render lewat jalur LAIN/remotion_api.py
     # terlepas dari ZIP ini ada isinya atau tidak).
     sfx_entries_by_cat = {}
+    # ✅2026-12-21: union kebutuhan kategori main+short (kalau short-scenespec
+    # sudah ada) -- 1 folder sfx/ bersama, kategori tetaplah kategori terlepas
+    # komposisi mana yg memakainya.
+    needed = set()
     if scenespec_obj:
-        needed = sfx_rules.needed_categories(scenespec_obj)
-        if needed:
-            try:
-                token = sfx_fetch.load_token()
-                sfx_fetch.ensure_cached(needed, token, n=4)  # 4/kategori -- utk AI MEMILIH
-                sfx_dir = work / "sfx"
-                manifest_lines = [
-                    "# SFX -- kandidat nyata dari Freesound (CC0/Attribution)", "",
-                    "Pilih salah satu per scene lewat `job-data/job-<id>.sfx_cues.json` "
-                    "(opsional, lihat BRIEFING.md §9) -- JANGAN buat/unggah file audio sendiri.", "",
-                    "| kategori | file | durasi | lisensi | kreator | link |",
-                    "|---|---|---|---|---|---|",
-                ]
-                for cat in sorted(needed):
-                    entries = sfx_fetch.list_cached(cat, n=4)
-                    if not entries:
-                        continue
-                    cat_dir = sfx_dir / cat
-                    cat_dir.mkdir(parents=True, exist_ok=True)
-                    for e in entries:
-                        dst = cat_dir / f"{e['id']}.mp3"
-                        if copy_if_exists(Path(e["cached_path"]), dst):
-                            lic_label = ("CC0 (bebas pakai)" if "zero" in (e.get("license") or "")
-                                         else "CC-BY (WAJIB kredit)")
-                            manifest_lines.append(
-                                f"| {cat} | `{cat}/{e['id']}.mp3` | {e.get('duration', '?')}s | "
-                                f"{lic_label} | {e.get('username', '?')} | {e.get('freesound_url', '')} |"
-                            )
-                            sfx_entries_by_cat.setdefault(cat, []).append(e)
-                if sfx_entries_by_cat:
-                    sfx_dir.mkdir(exist_ok=True)
-                    (sfx_dir / "MANIFEST.md").write_text("\n".join(manifest_lines) + "\n")
-            except Exception as e:
-                print(f"WARNING: sfx fetch/bundle gagal (dilewati, ZIP tetap jadi): {e!r}", file=sys.stderr)
+        needed |= set(sfx_rules.needed_categories(scenespec_obj))
+    if scenespec_short_obj:
+        needed |= set(sfx_rules.needed_categories(scenespec_short_obj))
+    if needed:
+        try:
+            token = sfx_fetch.load_token()
+            sfx_fetch.ensure_cached(needed, token, n=4)  # 4/kategori -- utk AI MEMILIH
+            sfx_dir = work / "sfx"
+            manifest_lines = [
+                "# SFX -- kandidat nyata dari Freesound (CC0/Attribution)", "",
+                "Pilih salah satu per scene lewat `job-data/job-<id>.sfx_cues.json` "
+                "(opsional, lihat BRIEFING.md §9) -- JANGAN buat/unggah file audio sendiri.", "",
+                "| kategori | file | durasi | lisensi | kreator | link |",
+                "|---|---|---|---|---|---|",
+            ]
+            for cat in sorted(needed):
+                entries = sfx_fetch.list_cached(cat, n=4)
+                if not entries:
+                    continue
+                cat_dir = sfx_dir / cat
+                cat_dir.mkdir(parents=True, exist_ok=True)
+                for e in entries:
+                    dst = cat_dir / f"{e['id']}.mp3"
+                    if copy_if_exists(Path(e["cached_path"]), dst):
+                        lic_label = ("CC0 (bebas pakai)" if "zero" in (e.get("license") or "")
+                                     else "CC-BY (WAJIB kredit)")
+                        manifest_lines.append(
+                            f"| {cat} | `{cat}/{e['id']}.mp3` | {e.get('duration', '?')}s | "
+                            f"{lic_label} | {e.get('username', '?')} | {e.get('freesound_url', '')} |"
+                        )
+                        sfx_entries_by_cat.setdefault(cat, []).append(e)
+            if sfx_entries_by_cat:
+                sfx_dir.mkdir(exist_ok=True)
+                (sfx_dir / "MANIFEST.md").write_text("\n".join(manifest_lines) + "\n")
+        except Exception as e:
+            print(f"WARNING: sfx fetch/bundle gagal (dilewati, ZIP tetap jadi): {e!r}", file=sys.stderr)
 
     # 5. BRIEFING.md
     template_list = extract_templates(REMOTION_REPO / "src/explainer/ExplainerVideo.jsx")
@@ -421,6 +494,26 @@ def main():
         briefing += BRIEFING_BROLL_SECTION.replace("{job_id}", job)
     if sfx_entries_by_cat:
         briefing += BRIEFING_SFX_SECTION.replace("{job_id}", job)
+    if has_short:
+        short_scenespec_status = (
+            f"SUDAH ada, `job-data/job-{short_job}.scenespec.json` -- LANJUTKAN dari situ "
+            "(jangan hapus scene lama)."
+            if has_scenespec_short else
+            f"BELUM ADA -- bangun dari nol, mulai dari `analysis/job-{short_job}.story-script.md`."
+        )
+        short_ask_text = (
+            "Petakan beat/scene yang BELUM punya entry, TERMASUK scene penutup untuk hold CTA "
+            "(lihat di atas). Ikuti house-style.md + §4-5 briefing ini, canvas VERTIKAL (bukan landscape)."
+            if has_scenespec_short else
+            f"Bangun scene-spec dari nol untuk short ini: baca `analysis/job-{short_job}.story-script.md`, "
+            "bagi jadi beat/scene VERTIKAL, JANGAN lupa scene penutup untuk hold CTA (lihat di atas), tulis "
+            f"`job-data/job-{short_job}.scenespec.json` lengkap."
+        )
+        briefing += (
+            BRIEFING_SHORT_SECTION.replace("{job_id}", job)
+            .replace("{short_scenespec_status}", short_scenespec_status)
+            .replace("{short_ask_text}", short_ask_text)
+        )
     (work / "BRIEFING.md").write_text(briefing)
 
     # 6. zip -- ke --dest kalau diberi (mis. outdir orchestrator), else ~/handoff/
@@ -434,8 +527,23 @@ def main():
                 zf.write(p, f"{arc_root}/{p.relative_to(work)}")
     shutil.rmtree(work)
 
+    # (2026-12-19, permintaan user) hapus ZIP handoff LAMA job ini di dest_dir --
+    # tiap rebuild (TTS/narration_realign/dll) bikin ZIP baru tanpa pernah
+    # menghapus yg lama, jadi folder menumpuk banyak ZIP basi + bikin org yg
+    # menyiapkan upload (manusia atau Claude lain) bingung mana yg final.
+    # Pola nama persis job ini saja -- tak menyentuh file/ZIP job lain.
+    removed_old = []
+    for old in dest_dir.glob(f"job-{job}-remotion-handoff-*.zip"):
+        if old != zip_path:
+            old.unlink()
+            removed_old.append(old.name)
+
     print(f"OK: {zip_path} ({zip_path.stat().st_size} bytes)")
-    print(f"repo HEAD: {head}, canon_props={canon_name}, scenespec={has_scenespec}, panduan={has_panduan}, analysis_files={len(copied_analysis)}")
+    if removed_old:
+        print(f"ZIP lama dihapus: {', '.join(removed_old)}")
+    print(f"repo HEAD: {head}, canon_props={canon_name}, scenespec={has_scenespec}, panduan={has_panduan}, "
+          f"analysis_files={len(copied_analysis)}, short={has_short}"
+          + (f" (scenespec_short={has_scenespec_short}, analysis_files_short={len(copied_analysis_short)})" if has_short else ""))
 
 
 if __name__ == "__main__":

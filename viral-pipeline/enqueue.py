@@ -11,7 +11,7 @@ Dipakai integrasi browser (hulu) atau manual.
 category: viral_video | menuju_viral_video
 views: opsional, manual (dilihat sendiri sblm enqueue) -- dipakai Title.md di reproductions/
 """
-import os, sys, re, subprocess, argparse
+import os, sys, re, subprocess, argparse, time
 from urllib.parse import urlparse, parse_qs
 
 DBVPS = "db-vps"
@@ -27,11 +27,29 @@ def trigger_drain():
     """Background, non-blocking -- enqueue.py TAK menunggu drain selesai
     (bisa makan menit kalau video panjang/ML whisper lambat). run-drain.sh
     SENDIRI sudah aman no-op diam kalau .50 belum aktif -- gagal di sini
-    (proses tak ketemu dll) TAK PERNAH menggagalkan enqueue."""
+    (proses tak ketemu dll) TAK PERNAH menggagalkan enqueue.
+
+    (2026-12-21) DULU plain subprocess.Popen(start_new_session=True) --
+    itu lepas dari process-group/SESSION pemanggil, TAPI TETAP di cgroup
+    systemd pemanggil (dashboard_api.py, KillMode=control-group = default).
+    Terbukti nyata job #31: restart viral-dashboard-api.service (muat kode
+    baru) ikut MEMBUNUH job yg lagi diproses, SENYAP (nol log error), status
+    DB nyangkut 'processing' selamanya -- dicek, bukan OOM/disk/crash lain,
+    waktu mati persis pas restart. Fix: `sudo systemd-run --scope --collect`
+    taruh run-drain.sh di scope SYSTEM TERPISAH (anak PID 1 langsung, bukan
+    cgroup service pemanggil) -- restart/stop service pemanggil APA PUN
+    (dashboard_api.py SEKARANG, servis lain yg nanti ikut panggil fungsi ini)
+    tak lagi bisa membunuhnya. `sudo -n` krn user py NOPASSWD:ALL (`sudo -n -l`).
+    `systemd-run --user` (tanpa sudo) SENGAJA tak dipakai -- Linger=no, bakal
+    gagal (nol XDG_RUNTIME_DIR) kalau dipanggil dari konteks servis system
+    tanpa sesi login aktif, pola PERSIS kasus dashboard_api.py ini."""
     try:
-        subprocess.Popen(["bash", RUN_DRAIN], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                          start_new_session=True)
+        subprocess.Popen(
+            ["sudo", "-n", "systemd-run", "--scope", "--collect",
+             f"--unit=run-drain-{os.getpid()}-{int(time.time())}",
+             "--", "bash", RUN_DRAIN],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            start_new_session=True)
     except Exception as e:
         print(f"(peringatan: gagal memicu run-drain.sh otomatis: {e!r} -- "
               f"jalankan manual: bash {RUN_DRAIN})", file=sys.stderr)
