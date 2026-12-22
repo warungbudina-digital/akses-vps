@@ -66,10 +66,32 @@ if ! reachable_cs "$G_HOST"; then
 fi
 log "$G_HOST reachable -> jalankan CDP reconnect di notebook."
 
-# ── 3. jalankan cdp_colab_reconnect.py DI .61 (port 9222 loopback-only) ──
-rc=0
+# ── 3. jalankan cdp_colab_reconnect.py DI .61 (port 9222 loopback-only) --
+# DI BACKGROUND, supaya langkah 4 bisa poll tunnel BERSAMAAN (bukan nunggu
+# CDP kelar dulu baru mulai cek -- tunnel bisa hidup jauh sebelum polling
+# WG_PRIVATE_KEY selesai di notebook).
+cdp_log="$(mktemp)"
 ssh "${CS_SSHOPTS[@]}" "$G_HOST" "timeout $((MAX_WAIT + 60)) python3 -" \
-  "$MAX_WAIT" < "$HERE/cdp_colab_reconnect.py" || rc=$?
+  "$MAX_WAIT" < "$HERE/cdp_colab_reconnect.py" > "$cdp_log" 2>&1 &
+cdp_pid=$!
+
+# ── 4. verifikasi dari sisi HUB, poll BERSAMAAN selagi CDP masih jalan ──
+log "CDP jalan di background (pid $cdp_pid) -> poll tunnel dari HUB sampai ${MAX_WAIT}s."
+t0=$(date +%s)
+while kill -0 "$cdp_pid" 2>/dev/null && [ $(( $(date +%s) - t0 )) -lt "$MAX_WAIT" ]; do
+  if tunnel_alive; then
+    log "SUKSES: tunnel terverifikasi hidup (curl $TUNNEL_URL) setelah $(( $(date +%s) - t0 ))s."
+    log "handshake terbaru peer colab: $(sudo wg show wg0 latest-handshakes 2>/dev/null | grep "$WG_PEER_PUBKEY" || echo '<butuh sudo>')"
+    rm -f "$COOLDOWN_FILE"
+    kill "$cdp_pid" 2>/dev/null; wait "$cdp_pid" 2>/dev/null
+    exit 0
+  fi
+  sleep 10
+done
+
+rc=0
+wait "$cdp_pid" || rc=$?
+sed 's/^/[cdp] /' "$cdp_log"; rm -f "$cdp_log"
 
 case "$rc" in
   3)
@@ -93,18 +115,21 @@ case "$rc" in
     ;;
 esac
 
-# ── 4. verifikasi dari sisi HUB, poll sampai MAX_WAIT (bukan percaya CDP) ──
-log "CDP lapor reconnect+Jalankan-semua terkirim -> poll tunnel dari HUB sampai ${MAX_WAIT}s."
-t0=$(date +%s)
-while [ $(( $(date +%s) - t0 )) -lt "$MAX_WAIT" ]; do
+# CDP exit 0 (reconnect+Jalankan-semua settled) tapi loop poll di atas sudah
+# berhenti duluan (proses CDP selesai sebelum tunnel sempat hidup) -- 1 cek
+# terakhir + sisa waktu, baru declare gagal.
+sisa=$(( MAX_WAIT - ($(date +%s) - t0) ))
+[ "$sisa" -lt 30 ] && sisa=30
+log "CDP selesai (exit 0) -> cek akhir tunnel, sisa anggaran waktu ${sisa}s."
+t0b=$(date +%s)
+while [ $(( $(date +%s) - t0b )) -lt "$sisa" ]; do
   if tunnel_alive; then
-    log "SUKSES: tunnel terverifikasi hidup (curl $TUNNEL_URL) setelah $(( $(date +%s) - t0 ))s."
-    hs=$(sudo wg show wg0 dump 2>/dev/null | awk -v k="$WG_PEER_PUBKEY" '$1==k{print $5}')
-    log "handshake epoch peer colab (.14): ${hs:-<nol wg0/butuh sudo>}"
+    log "SUKSES: tunnel terverifikasi hidup (curl $TUNNEL_URL)."
+    log "handshake terbaru peer colab: $(sudo wg show wg0 latest-handshakes 2>/dev/null | grep "$WG_PEER_PUBKEY" || echo '<butuh sudo>')"
     rm -f "$COOLDOWN_FILE"
     exit 0
   fi
-  sleep 15
+  sleep 10
 done
-log "GAGAL: $MAX_WAIT s berlalu, tunnel TETAP tak terjawab dari hub meski CDP lapor jalan."
+log "GAGAL: tunnel TETAP tak terjawab dari hub meski CDP lapor reconnect+Jalankan-semua settled."
 exit 1

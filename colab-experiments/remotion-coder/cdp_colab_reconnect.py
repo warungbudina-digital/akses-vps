@@ -201,21 +201,28 @@ async def main():
             sys.exit(1)
         print("klik 'Sambungkan kembali' terkirim, poll hasil...")
 
-        # poll max 20s utk salah satu: dialog limit GPU muncul, ATAU tombol
-        # reconnect sudah hilang (artinya proses reconnect diterima backend).
+        # Poll max 40s. "Sambungkan kembali" sempat HILANG sesaat selagi status
+        # "Menghubungkan..." (transient) SEBELUM dialog limit muncul -- jangan
+        # anggap itu "reconnected" dari 1 cek instan. Syaratkan SETTLED: absen
+        # teks reconnect DI 3 cek berturut (2dtk) DAN nol dialog limit selama itu.
         t0 = time.time()
         outcome = None
-        while time.time() - t0 < 20:
-            await asyncio.sleep(1)
+        stable_absent = 0
+        while time.time() - t0 < 40:
+            await asyncio.sleep(2)
             if await text_exists(ws, GPU_LIMIT_TEXT):
                 outcome = "gpu_limit"
                 break
-            if not await text_exists(ws, RECONNECT_TEXT):
+            if await text_exists(ws, RECONNECT_TEXT):
+                stable_absent = 0
+                continue
+            stable_absent += 1
+            if stable_absent >= 3:
                 outcome = "reconnected"
                 break
         if outcome is None:
-            print("GAGAL: 20s berlalu, status reconnect tak jelas (bukan limit, bukan "
-                  "tersambung) -- cek manual.", file=sys.stderr)
+            print("GAGAL: 40s berlalu, status reconnect tak jelas/tak settled (bukan "
+                  "limit, bukan tersambung stabil) -- cek manual.", file=sys.stderr)
             sys.exit(1)
 
         if outcome == "gpu_limit":
@@ -243,6 +250,7 @@ async def main():
                     granted = True
             if await text_exists(ws, GPU_LIMIT_TEXT):
                 print(f"[{int(time.time()-t0)}s] GAGAL: limit GPU muncul di tengah eksekusi.", file=sys.stderr)
+                await click_text(ws, "Tutup", exact=True)  # rapikan, best-effort
                 sys.exit(2)
             await asyncio.sleep(10)
 
