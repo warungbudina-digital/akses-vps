@@ -63,6 +63,17 @@ Contoh konsumsi compute unit: GPU T4 ≈ 1,19 CU/jam (100 CU ≈ 84 jam), GPU A1
 - **Kebijakan "cool down" (ditemukan 2026-08-22):** Google secara eksplisit menyebut evaluasi berbasis pola pemakaian historis — **akun dgn riwayat pemakaian rutin/wajar dapat kuota run lebih panjang drpd akun yg baru saja dipakai "abusively"** (definisi "abusively" tak dipublikasikan detail). Praktis: pemakaian **konsisten & moderat** (kerja pendek rutin) lebih menguntungkan jangka panjang drpd pemakaian sporadis-tapi-ekstrem (nganggur berminggu lalu tiba-tiba pakai GPU nonstop berjam-jam).
 - **Bukti nyata risiko suspensi (bukan cuma teori):** ada laporan publik developer (GitHub issue `googlecolab/colabtools`) akun ter-blokir *"suspected abusive activity"* — salah satu kasus terdokumentasi krn pakai **ngrok tunnel**, akun tersuspend **berbulan-bulan**. Larangan-larangan ini melonggar sedikit di paket berbayar selama saldo compute positif, tapi larangan "web service offering 24/7" pada dasarnya tetap berlaku secara semangat ToS — resource Colab diprioritaskan untuk *interactive use case*, bukan backend produksi.
 - Google mengumpulkan data prompt/kode/output untuk perbaikan produk, disimpan hingga 18 bulan — perlu diperhatikan kalau kerjaan sensitif.
+- **🔴 Insiden NYATA pertama (2026-12-22), bukan lagi cuma teori:** notebook
+  `colab-experiments/remotion-coder/remotion_coder_service.ipynb` (persis
+  pola tunnel+API yg diperingatkan di atas, lihat [[project_remotion_coder_colab_eval]])
+  kena dialog resmi *"Tidak dapat terhubung ke backend GPU... batas
+  penggunaan di Colab"* setelah **~110 menit runtime tersambung
+  terus-menerus** (03:03–04:53 UTC). **Temuan baru**: limit tampak mengikuti
+  lama runtime TERSAMBUNG (wall-clock), bukan cuma lama compute aktif --
+  pelengkap utk poin "cool down" di atas. Belum terkonfirmasi apakah pola
+  tunnel-as-service di atas ikut jadi penyebab (vs sekadar kuota wall-clock
+  biasa), tapi kejadian ini menguatkan supaya **disconnect runtime manual
+  segera setelah selesai kerja**, jangan dibiarkan menyala idle/lama.
 
 ### 1.3 Hacks optimal
 

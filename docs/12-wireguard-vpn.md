@@ -590,3 +590,46 @@ test regex.
 jalan tiap generate komponen asli lewat `curl`/script ini -- sebelumnya linter
 cuma hidup di notebook eval sekali-jalan. Dipakai: `python3 remotion_coder_client.py
 <nama> "<prompt>"`.
+
+### 🔴 Insiden: runtime Colab terputus krn limit kuota GPU (2026-12-22)
+
+Di tengah uji job-31 MAIN ([[project_remotion_coder_colab_eval]]), tunnel
+berhenti menjawab total jam 04:53:10 UTC -- bukan error bertahap, kernel
+notebook langsung stop (loop keep-alive, yg sudah jalan sejak 03:03:09 UTC
+= **~110 menit tersambung terus-menerus**, berhenti log tanpa jejak).
+
+**Penyebab terkonfirmasi** (klik "Sambungkan kembali" di UI Colab memunculkan
+dialog resmi): *"Tidak dapat terhubung ke backend GPU — Saat ini Anda tidak
+dapat terhubung ke GPU karena batas penggunaan di Colab."* -- limit kuota
+GPU tier gratis, **BUKAN** idle-disconnect (keep-alive ping-loop di atas
+sudah ada sejak awal dan tetap tak mencegah ini, krn memang bukan soal idle).
+
+**Pelajaran operasional**: limit kuota tampaknya mengikuti lama runtime
+TERSAMBUNG (wall-clock, ~110 menit sesi ini), bukan cuma lama panggilan
+inferensi aktif. Implikasi: **disconnect runtime manual begitu selesai
+kerja** (jangan biarkan sesi menyala lebih lama dari perlu), bukan cuma
+andalkan keep-alive supaya tetap hidup.
+
+**⚠️ Catatan ToS (belum terkonfirmasi sbg akar limit ini, tapi relevan)**:
+FAQ resmi Colab (`research.google.com/colaboratory/faq.html`, dicek
+2026-12-22) melarang eksplisit, utk runtime tier gratis: *"remote control
+such as SSH shells, remote desktops"*, *"bypassing the notebook UI to
+interact primarily via a web UI"*, dan (semua tier) *"using multiple
+accounts to work around access or resource usage restrictions"*. Arsitektur
+jalur ini (Ollama+tunnel sbg backend API, dipanggil langsung lewat `curl`
+tanpa lewat UI notebook) match dgn larangan kedua. Kalau proyek ini mau
+jadi backend permanen/"sub-agent" rutin, pertimbangkan Colab Pay-As-You-Go
+(restriksi ini berkurang dgn saldo compute unit positif) daripada
+mengandalkan tier gratis tanpa batas waktu.
+
+**Dibangun: skrip reconnect semi-otomatis** (bukan cron, lihat alasan di
+kepala filenya) --
+`colab-experiments/remotion-coder/cdp_colab_reconnect.py` +
+`bring-up-colab-remotion.sh`: klik "Sambungkan kembali" + "Jalankan semua" +
+grant akses secret `WG_PRIVATE_KEY` via CDP ke Chrome `.61` (port 9222,
+tab notebook yg sudah terbuka), reuse `CS_SSHOPTS`/`reachable_cs` dari
+`backup/lib-cs-deploy.sh` utk hop SSH ke `.61` (host-key berganti tiap VM
+Cloud Shell di-recycle, pola sama `.50`/`.60`). Deteksi dialog limit-GPU
+scr eksplisit → exit 2 + file cooldown 30 menit (`~/.colab-remotion-gpu-limit-cooldown`),
+supaya tak retry percuma selagi limit masih aktif. Dijalankan **manual**
+oleh user, bukan unattended.
