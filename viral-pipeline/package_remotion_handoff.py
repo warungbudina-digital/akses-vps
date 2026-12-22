@@ -81,8 +81,16 @@ frame-space yg SAMA:
 - **`<job>.remotion-props.json`** / varian caption-nya -- SELALU dibaca utuh
   apa adanya lewat `captions[]` (timing+teks final, JANGAN diubah -- lihat §4).
 - **`<job>.scenespec.json`** -- arahan visual: `{version, palette, characters[], scenes[], chapters[]}`.
-  Rentang frame yg TIDAK dicakup `scenes[]` otomatis fallback jadi caption-only
-  (nol overlay) -- scene-spec BOLEH parsial/sparse, ini BUKAN bug.
+  `scenes[]` **WAJIB menutup PERSIS 0..total_frames, nol gap/overlap** --
+  server render MEMVALIDASI KETAT ini (sejak 19/12, insiden job-26: scenespec
+  yg scene-nya cuma menutup sebagian lolos tanpa ditolak, baru ketahuan
+  SETELAH render selesai+dipush). Urutkan scene by `from_frame`: scene
+  berikutnya harus mulai PERSIS di `from_frame + duration_frames` scene
+  sebelumnya, dan scene TERAKHIR harus berakhir PERSIS di `total_frames`.
+  JANGAN sisakan rentang kosong di array. Cara paling aman: perpanjang
+  `duration_frames` scene SEBELUM/SESUDAH rentang kosong itu sampai menyentuh
+  batas scene tetangganya (tanpa mengubah `from_frame`/`template`/`params`
+  scene mana pun) -- ini cara yg dipakai+terbukti kerja di job-31.
 
 `ExplainerFromSpec` adalah SIBLING dari composition `ReproFromIR` (video lama,
 latar hijau polos utk chroma-key) -- **JANGAN sentuh/ubah apa pun yg terkait
@@ -479,11 +487,14 @@ def main():
         "Petakan beat/scene storyboard yg BELUM punya entry di `scenes[]` (cek frame mana yg masih fallback "
         "caption-only) -- utk tiap beat, putuskan REUSE 1 template yg sudah ada (kalau bentuk visualnya cocok) "
         "atau BANGUN 1 template baru (kalau tak ada yg cocok), ikuti house-style.md + §4-5 briefing ini. "
+        "WAJIB: begitu selesai, `scenes[]` harus menutup PERSIS 0..total_frames tanpa gap/overlap -- nol "
+        "fallback caption-only tersisa (lihat §1), karena endpoint render MENOLAK scenespec yg masih berlubang. "
         "Sekaligus perbaiki 2 celah di §5 pada template yg kamu sentuh."
         if has_scenespec else
         "Belum ada scene-spec sama sekali utk job ini -- bangun dari nol: baca `analysis/` + panduan (kalau ada), "
-        "bagi jadi beat/scene, tulis `job-data/job-" + job + ".scenespec.json` lengkap + template React yg diperlukan, "
-        "ikuti house-style.md + §4 briefing ini."
+        "bagi jadi beat/scene, tulis `job-data/job-" + job + ".scenespec.json` yg `scenes[]`-nya menutup PERSIS "
+        "0..total_frames tanpa gap/overlap (lihat §1 -- endpoint render MENOLAK scenespec yg berlubang) + "
+        "template React yg diperlukan, ikuti house-style.md + §4 briefing ini."
     )
     briefing += (
         BRIEFING_JOB_SECTION.replace("{job_id}", job)
@@ -503,11 +514,14 @@ def main():
         )
         short_ask_text = (
             "Petakan beat/scene yang BELUM punya entry, TERMASUK scene penutup untuk hold CTA "
-            "(lihat di atas). Ikuti house-style.md + §4-5 briefing ini, canvas VERTIKAL (bukan landscape)."
+            "(lihat di atas). Ikuti house-style.md + §4-5 briefing ini, canvas VERTIKAL (bukan landscape). "
+            "WAJIB: `scenes[]` harus menutup PERSIS 0..total_frames tanpa gap/overlap begitu selesai (lihat "
+            "§1 -- endpoint render MENOLAK scenespec yg berlubang)."
             if has_scenespec_short else
             f"Bangun scene-spec dari nol untuk short ini: baca `analysis/job-{short_job}.story-script.md`, "
             "bagi jadi beat/scene VERTIKAL, JANGAN lupa scene penutup untuk hold CTA (lihat di atas), tulis "
-            f"`job-data/job-{short_job}.scenespec.json` lengkap."
+            f"`job-data/job-{short_job}.scenespec.json` yg `scenes[]`-nya menutup PERSIS 0..total_frames tanpa "
+            "gap/overlap (lihat §1 -- endpoint render MENOLAK scenespec yg berlubang)."
         )
         briefing += (
             BRIEFING_SHORT_SECTION.replace("{job_id}", job)

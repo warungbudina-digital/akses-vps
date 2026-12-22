@@ -419,6 +419,7 @@ def _run_render(nid, lane, props_text, encoded_b64, props_meta, scenespec_b64=No
         log(f"[{jid}] artifact terunduh: {local_size} bytes")
 
         _apply_sfx(nid, status)
+        _try_auto_narration(nid, status)
         _push_to_rn7(nid, status)
 
     except Exception as e:
@@ -771,6 +772,35 @@ def _apply_narration(nid, status):
     return True, "narasi berhasil dimux, mengirim ulang ke RN7..."
 
 
+def _try_auto_narration(nid, status):
+    """(2026-12-22) Kalau narasi SUDAH siap saat video masih lokal (jarang,
+    tapi terjadi -- job-31 main, mp3 disiapkan lebih dulu lewat tts_api.py
+    terpisah, SELESAI sebelum render dipicu), mux SEKARANG sebelum push
+    pertama ke RN7 -- hindari round-trip pull besar dari RN7 kalau narasi
+    baru dimux manual lewat /apply-narration nanti (insiden job-31: pull
+    ulang 548MB dari RN7 gagal berkali-kali, adbd sempat wedge total, lihat
+    RUNBOOK/memori sesi 2026-12-22).
+
+    Dipanggil dari _run_render DAN _resume_from_run, tepat sebelum
+    _push_to_rn7 (pola sama _apply_sfx -- fungsi dibagi persis demi itu).
+
+    Fail-open PENUH (beda dari _apply_narration sendiri yg BUKAN fail-open
+    kalau dipanggil manual) -- di titik OTOMATIS ini, narasi belum siap
+    adalah kasus NORMAL (kebanyakan job), bukan error: video SFX-only tetap
+    dipush apa adanya, /apply-narration manual tetap fallback SAMA PERSIS
+    kalau mux otomatis ini dilewati/gagal."""
+    jid = f"job-{nid}"
+    try:
+        if _narration_precheck(nid, status) is None:
+            ok, msg = _apply_narration(nid, status)
+            if ok:
+                log(f"[{jid}] narasi langsung termux saat render (sudah siap duluan): {msg}")
+            else:
+                log(f"[{jid}] narasi ada tapi mux otomatis gagal (dilewati, fallback manual via /apply-narration tetap bisa): {msg}")
+    except Exception as e:
+        log(f"[{jid}] exception saat coba mux narasi otomatis (dilewati): {e!r}"[:500])
+
+
 def _delete_rn7_file(path):
     """Hapus 1 file RN7 by path -- dipakai `_apply_narration` setelah mux+push
     sukses, biar versi pra-narasi tak menumpuk di RN7 tiap kali tombol "Mux
@@ -1023,6 +1053,7 @@ def _resume_from_run(nid, status):
     status["local_size_bytes"] = local_size
     _write_status(nid, status)
     _apply_sfx(nid, status)
+    _try_auto_narration(nid, status)
     _push_to_rn7(nid, status)
 
 
