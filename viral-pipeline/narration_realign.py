@@ -77,6 +77,7 @@ from ir_to_remotion import build_captions, to_frame, FPS  # reuse -- jangan dupl
 REPRO_DIR = os.path.expanduser("~/viral-pipeline/reproductions")
 HANDOFF_SCRIPT = os.path.expanduser("~/akses-vps/viral-pipeline/package_remotion_handoff.py")
 GFOOTAGE_TEMPLATE_ROOT = "gfootage:raw-template/"
+TELEGRAM_SCRIPT = os.path.expanduser("~/akses-vps/backup/send-telegram.sh")  # duplikasi sengaja, sama pola orchestrator.py notify()
 
 SSH_KEY = os.path.expanduser("~/.ssh/akses-vps-cloudshell-admin")
 C50_HOST = "warungbudina@10.66.66.50"
@@ -93,6 +94,21 @@ WORD_COUNT_TOLERANCE = 0.15  # >15% beda jumlah kata ASR vs ground-truth -> jang
 
 def log(*a):
     print("[narration_realign]", *a, flush=True)
+
+
+def notify(msg):
+    """✅2026-12-23 (insiden job-35): dulu kegagalan di sini (mis. "ASR narasi
+    balik 0 subtitle_segments") cuma nulis status JSON yg nol orang cek --
+    ZIP handoff basi (sekarang ditandai DRAFT oleh package_remotion_handoff.py)
+    bisa diam2 nyangkut tanpa siapa pun sadar sampai ketahuan lewat 409 render
+    jauh di kemudian hari. Best-effort PENUH sama pola orchestrator.py --
+    gagal kirim Telegram TAK PERNAH boleh menggagalkan alur realign sendiri."""
+    try:
+        r = subprocess.run([TELEGRAM_SCRIPT, msg], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            log("  (notify Telegram gagal, rc=%s):" % r.returncode, (r.stderr or r.stdout or "").strip()[:150])
+    except Exception as e:
+        log("  (notify Telegram gagal, exception):", repr(e)[:150])
 
 
 def _job_dir(nid):
@@ -334,6 +350,7 @@ def main():
                                f"jalankan ulang 'python3 narration_realign.py {jid}' setelah .50 aktif.")
         _write_status(nid, status)
         log(f"  {status['message']}")
+        notify(f"⏸️ narration_realign {jid}: {status['message']} -- ZIP handoff tetap DRAFT sampai ini jalan.")
         return 0  # no-op BERSIH, bukan error -- caller (tts_api.py) tak boleh anggap job TTS gagal
 
     tmpdir = tempfile.mkdtemp(prefix=f"narration-realign-{jid}-")
@@ -344,7 +361,9 @@ def main():
     ok, err = wrap_mp3_to_video(mp3_path, local_mp4)
     if not ok:
         status.update(state="error", message=f"ffmpeg wrap gagal: {err}")
-        _write_status(nid, status); log(f"  ERROR: {err}"); return 1
+        _write_status(nid, status); log(f"  ERROR: {err}")
+        notify(f"🔴 narration_realign {jid} GAGAL: ffmpeg wrap gagal -- ZIP handoff tetap DRAFT/basi. {err}"[:300])
+        return 1
 
     status.update(state="asr_on_narration", message="Push ke .50 + /analyze (ASR ulang thd audio narasi final)...")
     _write_status(nid, status)
@@ -355,12 +374,18 @@ def main():
         pass
     if err:
         status.update(state="error", message=f"ASR narasi gagal: {err}")
-        _write_status(nid, status); log(f"  ERROR: {err}"); return 1
+        _write_status(nid, status); log(f"  ERROR: {err}")
+        notify(f"🔴 narration_realign {jid} GAGAL: ASR narasi gagal -- ZIP handoff tetap DRAFT/basi. {err}"[:300])
+        return 1
 
     subs = analysis.get("subtitle_segments") or []
     if not subs:
         status.update(state="error", message="ASR narasi balik 0 subtitle_segments -- cek log .50.")
-        _write_status(nid, status); log("  ERROR: 0 subtitle_segments"); return 1
+        _write_status(nid, status); log("  ERROR: 0 subtitle_segments")
+        notify(f"🔴 narration_realign {jid} GAGAL: ASR balik 0 subtitle_segments (cek log .50) -- "
+               f"ZIP handoff tetap DRAFT/basi, timing tak tersinkron ke narasi. Coba ulang manual: "
+               f"'python3 narration_realign.py {jid}'.")
+        return 1
 
     corrected_text = False
     if os.path.isfile(truth_path):
@@ -431,10 +456,19 @@ def main():
     status.update(state="rebuilding_handoff", message="Membangun ulang ZIP handoff + sync raw-template...")
     _write_status(nid, status)
     r = subprocess.run(["python3", HANDOFF_SCRIPT, nid, "--dest", jdir], capture_output=True, text=True, timeout=180)
-    if r.returncode != 0:
+    zip_still_draft = True  # default aman kalau rebuild gagal -- jangan klaim final tanpa bukti
+    rebuild_failed = r.returncode != 0
+    if rebuild_failed:
         log(f"  (handoff rebuild gagal, dilewati): {(r.stderr or r.stdout or '').strip()[:250]}")
+        notify(f"🔴 narration_realign {jid}: timing selesai disamakan TAPI rebuild ZIP handoff GAGAL -- "
+               f"ZIP lama di RN7/Gdrive basi. {(r.stderr or r.stdout or '').strip()[:200]}")
     else:
         log(f"  handoff ZIP: {(r.stdout or '').strip().splitlines()[-1][:150] if r.stdout else '(ok)'}")
+        # ✅2026-12-23: realign "{jid}" ini BISA selesai "done" tapi ZIP gabungan
+        # TETAP DRAFT -- mis. short-nya baru beres di sini, main-nya belum
+        # (atau sebaliknya), package_remotion_handoff.py mengecek KEDUANYA.
+        # Jangan klaim "selesai/final" di notify kalau ini masih terjadi.
+        zip_still_draft = "DRAFT:" in (r.stdout or "")
 
     # ✅2026-12-21: utk nid "<id>-short", jdir SUDAH folder job UTAMA (lihat fix
     # _job_dir() di atas) -- remote raw-template/ TUJUAN harus folder UTAMA yg
@@ -442,11 +476,13 @@ def main():
     # BUKAN "job-<id>-short/" (itu bikin isi job-<id>/ ter-duplikat ke folder
     # Gdrive baru yg salah nama tiap kali narasi short di-realign).
     remote = f"{GFOOTAGE_TEMPLATE_ROOT}job-{repro_base_id}/"
+    gdrive_push_ok = False
     try:
         rr = subprocess.run(["rclone", "copy", jdir, remote],
                             capture_output=True, text=True, timeout=180)
         if rr.returncode == 0:
             log(f"  raw-template -> {remote}")
+            gdrive_push_ok = True
             # ✅2026-12-23: package_remotion_handoff.py kini SELALU menormalisasi
             # "<id>-short" ke id dasar (1 ZIP gabungan, lihat fix di sana) --
             # nama ZIP lokal di jdir jadi job-{repro_base_id}-..., bukan
@@ -455,8 +491,13 @@ def main():
             _cleanup_stale_remote_zips(repro_base_id, jdir, remote)
         else:
             log(f"  (raw-template sync gagal): {(rr.stderr or rr.stdout or '').strip()[:200]}")
+            notify(f"🔴 narration_realign {jid}: timing selesai disamakan TAPI push Gdrive GAGAL -- "
+                   f"ZIP baru cuma ada di hub, raw-template/job-{repro_base_id}/ masih versi lama. "
+                   f"{(rr.stderr or rr.stdout or '').strip()[:200]}")
     except Exception as e:
         log(f"  (raw-template sync exception, dilewati): {e!r}")
+        notify(f"🔴 narration_realign {jid}: timing selesai disamakan TAPI push Gdrive GAGAL (exception) -- "
+               f"ZIP baru cuma ada di hub. {e!r}"[:300])
 
     status.update(
         state="done",
@@ -467,6 +508,15 @@ def main():
     )
     _write_status(nid, status)
     log(f"  DONE: {status['message']}")
+    if rebuild_failed or not gdrive_push_ok:
+        pass  # sudah dinotify di atas -- jangan kirim 2 pesan utk 1 penyebab
+    elif zip_still_draft:
+        notify(f"⚠️ narration_realign {jid} selesai, TAPI ZIP handoff job-{repro_base_id} MASIH DRAFT -- "
+               "sibling (main/short) satunya belum/gagal direalign. Jangan kirim ke Claude lain dulu.")
+    else:
+        notify(f"✅ narration_realign {jid} selesai, ZIP handoff job-{repro_base_id} FINAL -- Gdrive "
+               f"raw-template/ sudah dapat yg baru, RN7 menyusul lewat cron (s.d. ~30mnt). "
+               f"{status['message']}"[:300])
     return 0
 
 

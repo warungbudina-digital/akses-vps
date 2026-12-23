@@ -24,12 +24,17 @@ LOG="$HOME/viral-drain.log"
 
 log(){ echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "$LOG" >&2; }
 
-# cap log biar tak menggerus disk akses-vps
-[ -f "$LOG" ] && [ "$(wc -l <"$LOG")" -gt 800 ] && tail -400 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
-
 # 1. lock non-blocking — kalau drain lain jalan, keluar diam
 exec 9>"$LOCK"
 if ! flock -n 9; then log "drain lain sedang jalan, lewati."; exit 0; fi
+
+# ✅2026-12-23 (insiden job-36): cap log HARUS setelah lock didapat, bukan
+# sebelum -- dulu cron tick lain bisa motong (tail -400) log ini DI TENGAH
+# drain lain yg sedang aktif nulis (krn itu jalan SEBELUM cek lock), jadi
+# baris retry 409 job-36-short (kalau ada) bisa ikut kepotong tanpa ketahuan
+# -- bukan bukti tts_api.py tak nge-log, cuma log-nya kerotasi lewat.
+# cap log biar tak menggerus disk akses-vps
+[ -f "$LOG" ] && [ "$(wc -l <"$LOG")" -gt 800 ] && tail -400 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
 
 # 2. ada job pending? (DB-VPS selalu terjangkau dari akses-vps; query murah)
 PENDING="$(ssh db-vps "sudo -n -u postgres psql -d scraper -tAq -c \"select count(*) from media.video_ingest where status='pending' and attempts < max_attempts;\"" 2>/dev/null | tr -dc 0-9)"

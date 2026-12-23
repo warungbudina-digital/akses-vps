@@ -286,10 +286,60 @@ def copy_if_exists(src, dst):
     return False
 
 
+def _narration_duration_sec(mp3_path):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=nw=1:nk=1", str(mp3_path)],
+                            capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except (subprocess.SubprocessError, ValueError, TypeError, OSError):
+        return None
+
+
+def _timing_mismatch(label, props_path, mp3_path):
+    """✅2026-12-23 (insiden job-35 main + job-36-short + "ZIP pertama" --
+    permintaan user "tahan/beri label DRAFT pada ZIP pertama itu sampai
+    realign selesai"): di pipeline ini trigger_auto_tts() SELALU dipicu
+    otomatis utk SETIAP job begitu analisa selesai (bukan opsional) -- jadi
+    "narasi belum ada" bukan keadaan permanen, itu keadaan SEMENTARA sebelum
+    TTS sempat jalan. ZIP yg dibangun orchestrator.py SEBELUM TTS/realign
+    sempat jalan (kasus "ZIP pertama" tiap job baru) HARUS DRAFT jg, bukan
+    cuma kasus mismatch -- else persis gejala yg dikeluhkan user: ZIP pertama
+    lolos ditandai final, lalu jadi basi diam2 begitu narasi belakangan
+    ditambahkan tapi tak sempat ter-realign. Job yg MEMANG tak akan pernah
+    dapat narasi pakai --tanpa-narasi (lihat main()) utk skip gerbang ini.
+    TOLERANSI SAMA PERSIS (0,5dtk) dgn guard 409 di remotion_api.py /render,
+    supaya "final" di sini = pasti juga lolos submit render."""
+    if not props_path.is_file():
+        return f"{label}: {props_path.name} tak ketemu, tak bisa cek timing"
+    if not mp3_path.is_file():
+        return f"{label}: narasi TTS belum ada ({mp3_path.name}), timing masih sementara"
+    adur = _narration_duration_sec(mp3_path)
+    if adur is None:
+        return f"{label}: gagal baca durasi {mp3_path.name} via ffprobe"
+    try:
+        props = json.loads(props_path.read_text())
+    except Exception:
+        return f"{label}: {props_path.name} tak bisa diparse"
+    fps = props.get("fps") or 30
+    total_frames = props.get("total_frames") or props.get("totalFrames")
+    if not total_frames:
+        return f"{label}: total_frames tak ketemu di props, tak bisa cek timing"
+    expected_sec = total_frames / fps
+    diff = abs(expected_sec - adur)
+    if diff > 0.5:
+        return (f"{label}: props bertempo {expected_sec:.1f}dtk, narasi {mp3_path.name} "
+                f"durasinya {adur:.1f}dtk (selisih {diff:.1f}dtk >0,5dtk)")
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("job_id")
     ap.add_argument("--panduan", help="path panduan-animasi-*.md kalau tak otomatis ketemu")
+    ap.add_argument("--tanpa-narasi", action="store_true",
+                     help="job ini MEMANG tak akan pernah dapat narasi TTS -- skip cek kecocokan "
+                          "timing narasi sepenuhnya, ZIP selalu final (bukan DRAFT)")
     ap.add_argument("--dest", help="folder tujuan file ZIP (default ~/handoff/) -- "
                      "dipakai orchestrator.py utk taruh ZIP LANGSUNG di reproductions/job-<id>/ "
                      "supaya ikut ter-push ke raw-template oleh push_reproduction_template()")
@@ -409,6 +459,30 @@ def main():
             f"job-{short_job}.story-script.md", f"job-{short_job}.cutlist.txt",
         ]
         copied_analysis_short = [f for f in analysis_files_short if copy_if_exists(repro_dir / f, work / "analysis" / f)]
+
+    # ✅2026-12-23 (insiden job-35 main + job-36-short + "ZIP pertama", lihat
+    # _timing_mismatch()): ZIP ini TAK BOLEH ditandai final selama narasi TTS
+    # belum ada ATAU sudah ada tapi props belum/gagal direalign thd durasi
+    # narasi sungguhan -- trigger_auto_tts() di orchestrator.py SELALU
+    # memicu narasi utk tiap job begitu analisa selesai, jadi "ZIP pertama"
+    # (dibangun SEBELUM itu sempat jalan) juga provisional, bukan cuma kasus
+    # mismatch. Dulu zip begini lolos ditandai "selesai" (nama normal) walau
+    # timing-nya masih/jadi basi, Claude lain bangun scenespec thd frame
+    # salah, baru ketahuan di 409 render SETELAH scenespec jadi. --tanpa-narasi
+    # override utk job yg MEMANG tak pernah akan dapat narasi (lihat argparse
+    # di atas).
+    draft_reasons = []
+    if not args.tanpa_narasi:
+        err = _timing_mismatch("main", repro_dir / f"job-{job}.remotion-props.json",
+                                repro_dir / "tts" / f"job-{job}-narration-gemini.mp3")
+        if err:
+            draft_reasons.append(err)
+        if has_short:
+            err = _timing_mismatch("short", repro_dir / f"job-{short_job}.remotion-props.json",
+                                    repro_dir / "tts" / f"job-{short_job}-narration-gemini.mp3")
+            if err:
+                draft_reasons.append(err)
+    is_draft = bool(draft_reasons)
 
     # 4. house-style.md
     (work / "house-style.md").write_text(HOUSE_STYLE_MD)
@@ -538,13 +612,28 @@ def main():
             .replace("{short_scenespec_status}", short_scenespec_status)
             .replace("{short_ask_text}", short_ask_text)
         )
+    if is_draft:
+        banner = (
+            "# ⚠️ DRAFT -- JANGAN mulai scenespec dulu\n\n"
+            "Timing props di ZIP ini BELUM final:\n\n"
+            + "\n".join(f"- {r}" for r in draft_reasons) + "\n\n"
+            "Scene-spec yang dibangun thd frame count SEKARANG akan BERGESER lagi begitu "
+            "narasi TTS digenerate/disamakan durasinya (`narration_realign.py` akan menulis "
+            "ulang `total_frames`), dan render AKAN DITOLAK (409) kalau tetap dipaksa pakai "
+            "timing ini. Tunggu ZIP berikutnya tanpa label DRAFT sebelum mulai kerja.\n\n---\n\n"
+        )
+        briefing = banner + briefing
     (work / "BRIEFING.md").write_text(briefing)
 
     # 6. zip -- ke --dest kalau diberi (mis. outdir orchestrator), else ~/handoff/
     dest_dir = Path(args.dest) if args.dest else OUT_BASE
     dest_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = dest_dir / f"job-{job}-remotion-handoff-{ts}.zip"
-    arc_root = f"job-{job}-remotion-handoff-{ts}"
+    # ✅2026-12-23: "DRAFT-" ikut masuk bagian "*" di glob cleanup di bawah,
+    # jadi transisi DRAFT->final (atau sebaliknya, harusnya tak pernah terjadi)
+    # otomatis menghapus versi lama -- nol perubahan pola glob diperlukan.
+    name_ts = f"DRAFT-{ts}" if is_draft else ts
+    zip_path = dest_dir / f"job-{job}-remotion-handoff-{name_ts}.zip"
+    arc_root = f"job-{job}-remotion-handoff-{name_ts}"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(work.rglob("*")):
             if p.is_file():
@@ -569,7 +658,10 @@ def main():
         old.unlink()
         removed_old.append(old.name)
 
-    print(f"OK: {zip_path} ({zip_path.stat().st_size} bytes)")
+    print(f"{'DRAFT' if is_draft else 'OK'}: {zip_path} ({zip_path.stat().st_size} bytes)")
+    if is_draft:
+        for r in draft_reasons:
+            print(f"  DRAFT reason: {r}")
     if removed_old:
         print(f"ZIP lama dihapus: {', '.join(removed_old)}")
     print(f"repo HEAD: {head}, canon_props={canon_name}, scenespec={has_scenespec}, panduan={has_panduan}, "

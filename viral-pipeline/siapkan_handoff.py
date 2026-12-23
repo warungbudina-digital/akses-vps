@@ -20,6 +20,25 @@ atau status "analyzed" di dashboard):
    sana) -- skrip ini memverifikasi itu ketaatan, bukan cuma asumsi, supaya
    ZIP short berdiri sendiri (yg kehilangan instruksi vertikal 9:16 + CTA
    hold scene) tak lolos terkirim lagi.
+4. ✅2026-12-23 (insiden job-35 main + job-36-short): orchestrator.py membangun
+   ZIP PERTAMA SEBELUM TTS/narration_realign.py sempat jalan -- props di
+   dalamnya jadi tempo kasar sementara. Kalau narration_realign.py belakangan
+   GAGAL (mis. ASR balik 0 subtitle_segments, job-35) atau auto-trigger TTS
+   short-nya tak pernah sukses (job-36, kalah lomba budget retry 5mnt lawan
+   narasi utama panjang), props di ZIP/hub TETAP tempo lama -- padahal mp3
+   narasi sudah ada. Dulu skrip ini cuma cek ISI ZIP lengkap, TAK PERNAH cek
+   props cocok durasi mp3 narasi sungguhan -- jadi ZIP basi begini lolos
+   READY, Claude lain bangun scenespec thd frame yg salah, lalu baru ketahuan
+   lewat 409 "narasi SUDAH ada tapi render akan SIA-SIA" di remotion_api.py
+   /render SETELAH scenespec itu jadi. Fix: gerbang timing kini DI DALAM
+   package_remotion_handoff.py sendiri (`_timing_mismatch()`, TOLERANSI SAMA
+   PERSIS 0,5dtk dgn guard render) -- skrip ITU yg memutuskan nama ZIP
+   job-<id>-remotion-handoff-DRAFT-<ts>.zip vs ...-<ts>.zip biasa (tanpa
+   DRAFT), skrip INI cuma membaca hasilnya (nama file), bukan menghitung
+   ulang. ZIP DRAFT TETAP di-push ke Gdrive/RN7 (menggantikan ZIP lama yg
+   tak berlabel) supaya siapa pun yg intip RN7 langsung lihat peringatannya
+   (banner di BRIEFING.md-nya sendiri) -- bukan ditahan diam-diam, itu balik
+   lagi ke insiden "analyzed tapi hilang di RN7" yg sudah pernah kejadian.
 
 Alur per job: rebuild -> buka ZIP & cek isi -> push ke Gdrive raw-template/
 (+ hapus ZIP basi di sana) -> jalankan rn7-template-sync.sh -> cek RN7 benar2
@@ -43,20 +62,40 @@ ADB_SERIAL = "10.66.66.6:5555"
 
 
 def sh(cmd, timeout=180):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        # ✅2026-12-23: dulu TimeoutExpired tak ditangkap -- 1 job yg macet
+        # (mis. rn7-template-sync.sh nunggu adb lambat/RN7 layar mati, lihat
+        # feedback_rn7_adb_push_screen_off_throttle.md) bikin SELURUH skrip
+        # crash via traceback mentah, job2 lain yg belum diproses jg ikut
+        # nol hasil -- padahal harusnya cuma job itu NOT READY.
+        return subprocess.CompletedProcess(cmd, 124, stdout=(e.stdout or ""),
+                                            stderr=f"timeout {timeout}s")
 
 
-def rebuild(job_id):
+def rebuild(job_id, tanpa_narasi=False):
+    """Panggil package_remotion_handoff.py (subprocess, BUKAN import -- sama
+    pola orchestrator.py, isolasi proses) -- skrip ITU yg memutuskan DRAFT vs
+    final (lihat _timing_mismatch() di sana), di sini cuma baca hasilnya dari
+    nama file + baris "DRAFT reason: ..." di stdout, nol hitung ulang."""
     repro_dir = REPRO_BASE / f"job-{job_id}"
     if not repro_dir.is_dir():
-        return None, f"folder {repro_dir} tak ada"
-    r = sh(["python3", str(HANDOFF_SCRIPT), job_id, "--dest", str(repro_dir)])
+        return None, False, [], f"folder {repro_dir} tak ada"
+    cmd = ["python3", str(HANDOFF_SCRIPT), job_id, "--dest", str(repro_dir)]
+    if tanpa_narasi:
+        cmd.append("--tanpa-narasi")
+    r = sh(cmd)
     if r.returncode != 0:
-        return None, f"rebuild gagal: {(r.stderr or r.stdout).strip()[:300]}"
+        return None, False, [], f"rebuild gagal: {(r.stderr or r.stdout).strip()[:300]}"
     zips = sorted(repro_dir.glob(f"job-{job_id}-remotion-handoff-*.zip"))
     if len(zips) != 1:
-        return None, f"rebuild selesai tapi jumlah ZIP != 1 ({len(zips)} ditemukan): {[z.name for z in zips]}"
-    return zips[0], None
+        return None, False, [], f"rebuild selesai tapi jumlah ZIP != 1 ({len(zips)} ditemukan): {[z.name for z in zips]}"
+    zip_path = zips[0]
+    is_draft = "-DRAFT-" in zip_path.name
+    draft_reasons = [ln.split("DRAFT reason:", 1)[1].strip()
+                      for ln in r.stdout.splitlines() if "DRAFT reason:" in ln]
+    return zip_path, is_draft, draft_reasons, None
 
 
 def verify_zip(job_id, zip_path):
@@ -108,8 +147,8 @@ def verify_zip(job_id, zip_path):
             w = h = None
             if has(raw_short):
                 try:
-                    props = json.loads(read(raw_short))
-                    w, h = props.get("width"), props.get("height")
+                    short_props = json.loads(read(raw_short))
+                    w, h = short_props.get("width"), short_props.get("height")
                 except Exception:
                     pass
             if w is None or h is None:
@@ -153,26 +192,40 @@ def sync_to_rn7(job_id, zip_path):
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit("pemakaian: siapkan_handoff.py <job_id> [<job_id> ...]")
+    args = sys.argv[1:]
+    tanpa_narasi = "--tanpa-narasi" in args
+    job_ids = [a for a in args if a != "--tanpa-narasi"]
+    if not job_ids:
+        sys.exit("pemakaian: siapkan_handoff.py [--tanpa-narasi] <job_id> [<job_id> ...]")
     overall_ok = True
-    for job_id in sys.argv[1:]:
+    for job_id in job_ids:
         print(f"\n=== job-{job_id} ===")
-        zip_path, err = rebuild(job_id)
+        zip_path, is_draft, draft_reasons, err = rebuild(job_id, tanpa_narasi=tanpa_narasi)
         if err:
             print(f"NOT READY: {err}")
             overall_ok = False
             continue
         problems = verify_zip(job_id, zip_path)
         if problems:
+            # isi rusak -- JANGAN push, ZIP begini tak berguna di RN7 jg
             print(f"NOT READY ({zip_path.name}):")
             for p in problems:
                 print(f"  - {p}")
             overall_ok = False
             continue
+        # Push TETAP jalan meski DRAFT -- menggantikan ZIP lama yg tak
+        # berlabel di RN7/Gdrive dgn yg sudah jelas peringatannya (banner di
+        # BRIEFING.md-nya), bukan ditahan diam2 (lihat insiden "analyzed tapi
+        # hilang di RN7" di project_rn7_markor_gdrive_sync.md).
         sync_err = sync_to_rn7(job_id, zip_path)
         if sync_err:
             print(f"NOT READY (isi ZIP OK, tapi distribusi gagal): {sync_err}")
+            overall_ok = False
+            continue
+        if is_draft:
+            print(f"NOT READY -- DRAFT ({zip_path.name}), sudah di-push ke RN7 dgn label DRAFT:")
+            for r in draft_reasons:
+                print(f"  - {r}")
             overall_ok = False
             continue
         print(f"READY: {zip_path.name} -- isi lengkap + sudah sampai di RN7 "

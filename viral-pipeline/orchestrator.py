@@ -116,8 +116,20 @@ DASHBOARD_TOKEN_FILE = os.path.expanduser("~/.config/viral-dashboard/credentials
 # -- short selalu dicoba SETELAH main, jadi hampir pasti 409 "sedang diproses"
 # kalau langsung dicoba. Retry dgn jeda (bukan nyerah di percobaan pertama)
 # supaya short TETAP dapat giliran otomatis begitu main selesai.
-AUTO_TTS_SHORT_BUSY_WAIT_SEC = 20
-AUTO_TTS_SHORT_BUSY_RETRIES = 15  # 15*20dtk = anggaran tunggu ~5 menit
+# ✅2026-12-23 (insiden job-36, akar DIDUGA dari durasi -- "nol jejak di
+# viral-drain.log saat ini" krn log itu di-cap 400 baris & sudah kerotasi
+# lewat, BUKAN bukti tts_api.py tak nge-log; job-31/34/35 di log YG MASIH ADA
+# justru menunjukkan retry 409 DICATAT normal): anggaran lama cuma ~5 menit
+# (15*20dtk), narasi UTAMA job-36 sendiri (16.210 char/15 chunk) makan ~8
+# menit lewat tts-status.json -- kalau retry short mulai brengan main & habis
+# SEBELUM main selesai, short tak pernah ketrigger. Naikkan ke anggaran
+# ~40 menit (cukup utk narasi terpanjang yg pernah terlihat + marjin) -- loop
+# retry keluar SECEPATNYA begitu lock bebas, jadi menaikkan RETRIES tak
+# menambah waktu tunggu kalau sukses lebih awal, cuma menaikkan batas atas.
+# Juga dipakai utk MAIN (dulu 0 retry -- 1x 409 krn job lain masih diproses
+# tts_api lsg nyerah, main tak pernah dicoba lagi sama sekali).
+AUTO_TTS_BUSY_WAIT_SEC = 20
+AUTO_TTS_BUSY_RETRIES = 120  # 120*20dtk = anggaran tunggu ~40 menit
 
 def sh(args, inp=None, timeout=None):
     return subprocess.run(args, input=inp, capture_output=True, text=True, timeout=timeout)
@@ -635,10 +647,14 @@ def trigger_auto_tts(job, outdir):
             prev = _post("/api/tts/preview", {"raw_text": raw_text})
         except Exception as e:
             log(f"  (auto-tts {tts_jid}: preview gagal, dilewati):", repr(e)[:200])
+            notify(f"⚠️ auto-tts {tts_jid}: preview gagal, narasi DILEWATI -- generate manual via "
+                   f"inputsrt.html kalau tetap perlu. {e!r}"[:300])
             return
         cleaned = prev.get("cleaned_text")
         if not prev.get("ok") or not cleaned:
             log(f"  (auto-tts {tts_jid}: preview tak OK/teks kosong, dilewati):", str(prev)[:200])
+            notify(f"⚠️ auto-tts {tts_jid}: preview tak OK/teks kosong, narasi DILEWATI -- cek manual "
+                   f"via inputsrt.html. {str(prev)[:200]}")
             return
         for w in prev.get("warnings", []):
             log(f"  auto-tts {tts_jid} warning: {w}")
@@ -652,22 +668,28 @@ def trigger_auto_tts(job, outdir):
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")[:200]
                 if e.code == 409 and attempt < busy_retries:
-                    log(f"  (auto-tts {tts_jid}: tts_api sibuk, tunggu {AUTO_TTS_SHORT_BUSY_WAIT_SEC}dtk "
+                    log(f"  (auto-tts {tts_jid}: tts_api sibuk, tunggu {AUTO_TTS_BUSY_WAIT_SEC}dtk "
                         f"lalu coba lagi [{attempt+1}/{busy_retries}]):", body)
-                    time.sleep(AUTO_TTS_SHORT_BUSY_WAIT_SEC)
+                    time.sleep(AUTO_TTS_BUSY_WAIT_SEC)
                     continue
                 if e.code == 409:
                     log(f"  (auto-tts {tts_jid}: tts_api masih sibuk setelah retry, dilewati -- "
                         f"bisa generate manual via inputsrt.html):", body)
+                    notify(f"⚠️ auto-tts {tts_jid}: tts_api masih sibuk setelah ~{busy_retries * AUTO_TTS_BUSY_WAIT_SEC // 60}mnt "
+                           f"nunggu, narasi DILEWATI -- generate manual via inputsrt.html kalau tetap perlu.")
                 else:
                     log(f"  (auto-tts {tts_jid}: generate gagal HTTP {e.code}, dilewati):", body)
+                    notify(f"⚠️ auto-tts {tts_jid}: generate gagal HTTP {e.code}, narasi DILEWATI -- "
+                           f"cek manual via inputsrt.html. {body}"[:300])
                 return
             except Exception as e:
                 log(f"  (auto-tts {tts_jid}: generate gagal, dilewati):", repr(e)[:200])
+                notify(f"⚠️ auto-tts {tts_jid}: generate gagal (exception), narasi DILEWATI -- "
+                       f"cek manual via inputsrt.html. {e!r}"[:300])
                 return
 
-    _run(jid, os.path.join(outdir, f"job-{jid}.srt"))
-    _run(f"{jid}-short", os.path.join(outdir, f"job-{jid}-short.srt"), busy_retries=AUTO_TTS_SHORT_BUSY_RETRIES)
+    _run(jid, os.path.join(outdir, f"job-{jid}.srt"), busy_retries=AUTO_TTS_BUSY_RETRIES)
+    _run(f"{jid}-short", os.path.join(outdir, f"job-{jid}-short.srt"), busy_retries=AUTO_TTS_BUSY_RETRIES)
 
 
 def _last_line(r):

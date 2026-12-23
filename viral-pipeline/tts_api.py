@@ -127,6 +127,16 @@ ACTIVE_STATES = {"validating", "generating_chunks", "concatenating", "verifying"
 
 _lock = threading.Lock()
 _busy = {"job_id": None}
+# ✅2026-12-23 (insiden job-35, ASR .50 balik 0 subtitle_segments -- sebab
+# pasti belum ketemu, tapi job-35-short.narration-realign TUMPANG TINDIH
+# dgn window main yg gagal, lihat memory project_narration_timing_gate_incident):
+# _run_narration_realign_bg() SENGAJA jalan di thread TERPISAH dari `_busy`
+# (supaya job TTS BERIKUTNYA tak nunggu ASR .50 yg bisa makan menit) -- tapi
+# itu jg bikin 2 subprocess narration_realign.py (mis. main+short job yg
+# sama) BISA jalan BARENGAN, berebut .50 yg cuma 1 instance kecil. Lock
+# TERPISAH ini cuma menyerialkan panggilan .50 itu sendiri, TAK menahan
+# `_busy` TTS sama sekali.
+_realign_lock = threading.Lock()
 JOB_ID_RE = re.compile(r"^(?:job-)?([A-Za-z0-9_-]{1,40})$")
 SENT_RE = re.compile(r"(?<=[.!?]) +")
 TAG_RE = re.compile(r"<[^>]+>")
@@ -657,13 +667,14 @@ def _run_narration_realign_bg(nid, duration=0.0):
     status akhir). Angka generus krn ini cuma pagar pengaman -- skrip dalam
     sudah punya timeout per-tahap sendiri yg lebih presisi."""
     bg_timeout = max(1200, int(duration * 4) + 600)
-    try:
-        r = subprocess.run(["python3", NARRATION_REALIGN_SCRIPT, nid],
-                            capture_output=True, text=True, timeout=bg_timeout)
-        tail = (r.stdout or r.stderr or "").strip().splitlines()
-        log(f"[job-{nid}] narration_realign rc={r.returncode}: {tail[-1][:200] if tail else '(nol output)'}")
-    except Exception as e:
-        log(f"[job-{nid}] narration_realign exception (diabaikan, job TTS sendiri tak terdampak): {e!r}")
+    with _realign_lock:  # serialkan thd .50 -- lihat catatan _realign_lock di atas
+        try:
+            r = subprocess.run(["python3", NARRATION_REALIGN_SCRIPT, nid],
+                                capture_output=True, text=True, timeout=bg_timeout)
+            tail = (r.stdout or r.stderr or "").strip().splitlines()
+            log(f"[job-{nid}] narration_realign rc={r.returncode}: {tail[-1][:200] if tail else '(nol output)'}")
+        except Exception as e:
+            log(f"[job-{nid}] narration_realign exception (diabaikan, job TTS sendiri tak terdampak): {e!r}")
 
 
 def _push_to_rn7(nid, status):
