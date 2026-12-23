@@ -83,9 +83,13 @@ def upload_video(video_path, title, description, tags=None, privacy_status="priv
                   category_id="22"):
     """(2026-12-07) Resumable upload videos.insert -- TANPA google-api-python-client
     (tak terpasang di hub, no pip), murni urllib spt sisa modul ini. Upload SATU PUT
-    penuh (baca file ke memori, bukan chunked beneran) -- cukup buat file ~500MB khas
-    job remotion ini; kalau network putus di tengah, --upload diulang dari nol (initiate
-    baru), BUKAN resume byte-range (itu kompleksitas tak perlu utk skala ini).
+    penuh, TAPI body di-stream langsung dari file (file object, bukan bytes) --
+    (2026-12-23) fix WAJIB sebelum file VN export job-31 (1,28GB): hub cuma 1,9GB
+    RAM/~900MB available, `f.read()` penuh dulu bisa OOM proses lain (servis remotion
+    nol auto-restart). http.client native bisa kirim file-like object (baca+kirim per
+    blok), TANPA perlu chunked upload resumable byte-range manual. Kalau network putus
+    di tengah, --upload diulang dari nol (initiate baru), BUKAN resume byte-range (itu
+    kompleksitas tak perlu utk skala ini).
 
     privacy_status DEFAULT 'private' (STAGED, cocok pola premiere_pipeline.py scan->
     stage->approve) -- caller (social_publish_youtube.py) yg naikkan ke 'public' lewat
@@ -116,17 +120,17 @@ def upload_video(video_path, title, description, tags=None, privacy_status="priv
     if not upload_url:
         return {"ok": False, "error": "initiate sukses tapi header Location kosong"}
 
+    timeout = max(1800, size // (512 * 1024))  # asumsi floor 512KB/dtk, jgn putus prematur file besar
     with open(video_path, "rb") as f:
-        video_bytes = f.read()
-    put_req = urllib.request.Request(
-        upload_url, data=video_bytes, method="PUT",
-        headers={"Content-Type": "video/mp4", "Content-Length": str(size)},
-    )
-    try:
-        with urllib.request.urlopen(put_req, timeout=1800) as resp:
-            result = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        return {"ok": False, "error": f"upload byte gagal (rc={e.code}): {e.read().decode()[:500]}"}
+        put_req = urllib.request.Request(
+            upload_url, data=f, method="PUT",
+            headers={"Content-Type": "video/mp4", "Content-Length": str(size)},
+        )
+        try:
+            with urllib.request.urlopen(put_req, timeout=timeout) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "error": f"upload byte gagal (rc={e.code}): {e.read().decode()[:500]}"}
     return {"ok": True, "video_id": result["id"], "result": result}
 
 
