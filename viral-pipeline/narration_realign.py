@@ -395,7 +395,20 @@ def main():
         log(f"  (ground-truth {truth_path} tak ada -- caption pakai teks ASR mentah, TAK dikoreksi)")
 
     captions = build_captions(subs, 5)
-    duration_sec = max((s.get("end", 0) or 0) for s in subs)
+    asr_end_sec = max((s.get("end", 0) or 0) for s in subs)
+    dur_probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", mp3_path],
+        capture_output=True, text=True, timeout=20)
+    try:
+        mp3_dur_sec = float((dur_probe.stdout or "0").strip())
+    except ValueError:
+        mp3_dur_sec = 0.0
+    # total_frames HARUS >= durasi mp3 asli (ffprobe), bukan cuma akhir ucapan
+    # terakhir menurut ASR -- selisihnya (silence/padding ekor TTS) kalau
+    # diabaikan bikin total_frames < durasi mp3 sungguhan, lolos di sini tapi
+    # ditolak gate 409 render_api (job-37: ASR end 41.0dtk vs mp3 41.664dtk).
+    duration_sec = max(asr_end_sec, mp3_dur_sec)
     total_frames_new = max(1, to_frame(duration_sec))
     for c in captions:  # clamp jaga2 rounding ASR end > durasi audio
         if c["from_frame"] >= total_frames_new:
