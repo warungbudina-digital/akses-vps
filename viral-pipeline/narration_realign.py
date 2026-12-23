@@ -447,7 +447,12 @@ def main():
                             capture_output=True, text=True, timeout=180)
         if rr.returncode == 0:
             log(f"  raw-template -> {remote}")
-            _cleanup_stale_remote_zips(nid, jdir, remote)
+            # ✅2026-12-23: package_remotion_handoff.py kini SELALU menormalisasi
+            # "<id>-short" ke id dasar (1 ZIP gabungan, lihat fix di sana) --
+            # nama ZIP lokal di jdir jadi job-{repro_base_id}-..., bukan
+            # job-{nid}-... lagi. Pakai repro_base_id di sini juga, else glob
+            # di _cleanup_stale_remote_zips cocok nol file & ZIP basi menumpuk.
+            _cleanup_stale_remote_zips(repro_base_id, jdir, remote)
         else:
             log(f"  (raw-template sync gagal): {(rr.stderr or rr.stdout or '').strip()[:200]}")
     except Exception as e:

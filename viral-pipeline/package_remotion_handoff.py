@@ -139,7 +139,7 @@ waktu). Caption timing/teks TIDAK PERNAH diubah oleh kerja visual ini.
   (deterministik, nol file media eksternal dirender). **Video akhir TETAP
   bisa ada SFX** -- itu ditempel di tahap LAIN (pipeline hub, ffmpeg,
   SETELAH render selesai), bukan dari kode yang kamu tulis di sini. Kalau ZIP
-  ini punya folder `sfx/` + bagian "## 9." di bawah, kamu BOLEH (opsional)
+  ini punya folder `sfx/` + bagian "## 10." di bawah, kamu BOLEH (opsional)
   terlibat memilih file SFX spesifik -- kalau tidak ada, berarti belum ada
   kandidat tersedia utk job ini, bukan berarti SFX dasar tak jalan.
 - Warna/teks SELALU dari `scenespec.palette`/`characters[]`/`params` yg
@@ -299,10 +299,20 @@ def main():
     # -- job_id "<id>-short" (dipanggil narration_realign.py sendiri stlh narasi
     # short selesai, lihat HANDOFF_SCRIPT di situ) TAK dapat folder repro
     # terpisah; file-nya (job-<id>-short.*) ada DI DALAM folder job utama.
-    # Variabel `job` sendiri TETAP dipakai apa adanya (jadi "26-short") di
-    # SELURUH kode di bawah sbg prefix nama file -- cuma folder induknya saja
-    # yg di-strip di sini.
     repro_base_id = job[:-len("-short")] if job.endswith("-short") else job
+    # ✅2026-12-23 (insiden job-31/job-35, audit sebelum handoff ke Claude lain):
+    # dulu variabel `job` dibiarkan "<id>-short" apa adanya saat dipanggil begitu
+    # (narration_realign.py step 4b) -- ZIP yg dihasilkan jadi berdiri sendiri,
+    # job id = "<id>-short", lewat jalur §8 GENERIK (bukan BRIEFING_SHORT_SECTION/
+    # §11), jadi KEHILANGAN instruksi "WAJIB vertikal 9:16" + "scene penutup hold
+    # CTA" + "reuse palette/characters[] dari scenespec utama" -- 3 hal yg cuma
+    # ada di §11. Akibatnya job sama berakhir dgn 2 ZIP terpisah (main + short)
+    # alih-alih 1 ZIP gabungan spt job yg has_short-nya kebetulan ketahuan di
+    # invocation PERTAMA. Fix: SELALU normalisasi ke base id di sini -- apa pun
+    # argumen CLI-nya ("31" atau "31-short"), hasilnya SELALU 1 ZIP gabungan
+    # job-<base>-remotion-handoff-*.zip dgn §11 (kalau short ada), nol variasi
+    # tergantung urutan/timing narasi mana yg lebih dulu selesai.
+    job = repro_base_id
     repro_dir = REPRO_BASE / f"job-{repro_base_id}"
     if not repro_dir.is_dir():
         sys.exit(f"ERROR: folder job tak ketemu: {repro_dir}")
@@ -406,7 +416,7 @@ def main():
     # 4b. sfx/ -- file SFX NYATA (Freesound) relevan utk job ini, kalau
     # scenespec sudah ada. Best-effort: kegagalan fetch (token kosong/
     # Freesound down) TAK pernah menggagalkan packaging ZIP -- cuma sfx/
-    # jadi kosong & BRIEFING.md §9 tak disertakan (lihat §4 kontrak keras,
+    # jadi kosong & BRIEFING.md §10 tak disertakan (lihat §4 kontrak keras,
     # SFX tetap otomatis ditempel di render lewat jalur LAIN/remotion_api.py
     # terlepas dari ZIP ini ada isinya atau tidak).
     sfx_entries_by_cat = {}
@@ -426,7 +436,7 @@ def main():
             manifest_lines = [
                 "# SFX -- kandidat nyata dari Freesound (CC0/Attribution)", "",
                 "Pilih salah satu per scene lewat `job-data/job-<id>.sfx_cues.json` "
-                "(opsional, lihat BRIEFING.md §9) -- JANGAN buat/unggah file audio sendiri.", "",
+                "(opsional, lihat BRIEFING.md §10) -- JANGAN buat/unggah file audio sendiri.", "",
                 "| kategori | file | durasi | lisensi | kreator | link |",
                 "|---|---|---|---|---|---|",
             ]
@@ -551,6 +561,13 @@ def main():
         if old != zip_path:
             old.unlink()
             removed_old.append(old.name)
+    # ✅2026-12-23: ZIP "-short" berdiri sendiri dari SEBELUM fix normalisasi di
+    # atas (job-<base>-short-remotion-handoff-*.zip) -- kini selalu superseded
+    # begitu ZIP gabungan job-<base> ini dibangun ulang, hapus juga biar nol
+    # org bingung ada 2 ZIP padahal sekarang cuma 1 yg valid.
+    for old in dest_dir.glob(f"job-{job}-short-remotion-handoff-*.zip"):
+        old.unlink()
+        removed_old.append(old.name)
 
     print(f"OK: {zip_path} ({zip_path.stat().st_size} bytes)")
     if removed_old:
