@@ -107,6 +107,6 @@ fi
 # Backup KEDUA ke HF dataset privat (independen dari hasil push RN7 di atas --
 # staging sudah fresh dari rclone copy barusan, worth dibackup terlepas RN7
 # reachable atau tidak). Mitigasi risiko rclone client_id Gdrive retirement.
-bash "$(dirname "$0")/rn7-template-hf-backup.sh"
+#HFBACKUP-NONAKTIF-20261213-user-revisi-sedona-method# bash "$(dirname "$0")/rn7-template-hf-backup.sh"
 
 exit 0
