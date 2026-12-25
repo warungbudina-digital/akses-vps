@@ -1,0 +1,218 @@
+Anda menulis SATU file komponen React baru untuk composition Remotion
+"ExplainerFromSpec" (video pipeline produksi nyata, remotion@4.0.290, react@18.3.1).
+
+KONTRAK WAJIB (lihat SCENESPEC.md proyek ini):
+- JSX MURNI, bukan TSX.
+- Signature fungsi WAJIB: ({ width, height, durationInFrames, params, palette, characters }) => { ... }
+  -- panggil useCurrentFrame() sendiri di dalam komponen (Remotion otomatis beri frame LOKAL
+  lewat <Sequence> pembungkusnya, JANGAN hitung offset manual).
+- GENERIK total: NOL teks/warna/nama hardcoded di dalam komponen. SEMUA teks lewat `params`,
+  SEMUA warna lewat `palette` (fallback warna netral kalau field palette kosong, pola:
+  `palette.text || "#FFFFFF"`). Supaya reusable lintas job lain.
+- Animasi HANYA dari useCurrentFrame/interpolate/spring (package "remotion"). NOL CSS
+  animation/@keyframes/transition, NOL setTimeout, NOL Math.random() tanpa seed (harus
+  deterministik utk render frame-by-frame headless).
+- NOL <Audio>/staticFile -- render Remotion ini SENGAJA senyap total, SFX ditempel
+  belakangan di luar kode ini.
+- Import HANYA dari "remotion", "react", dan file lokal relatif proyek ini (lihat contoh:
+  "../Stage.jsx", "../motion.js"). JANGAN import package npm lain.
+- Pakai `<Stage>` (wadah resmi, lihat contoh di bawah) utk bungkus isi -- JANGAN bikin
+  posisi absolute manual sendiri thd `height`/`width` penuh, Stage sudah urus zona aman.
+- Reuse primitif gerak yg SUDAH ADA di motion.js (idleY, idleScale, popAt, fadeAt,
+  enterStyle, CLAMP) -- JANGAN reinvent easing dari nol.
+- Balas HANYA kode JSX lengkap siap pakai. TANPA markdown fence (```), TANPA penjelasan
+  sebelum/sesudah kode.
+
+ATURAN GAYA RUMAH (house-style, WAJIB):
+- Elemen masuk: ease-out, bukan fade polos (gabung scale/translate+opacity).
+- Elemen dalam 1 scene muncul BERGANTIAN (selisih ~0,1-0,2dtk / 3-6 frame @30fps), bukan
+  serentak semua.
+- Objek fokus WAJIB ada gerak idle (napas/goyang kecil) sepanjang scene tampil -- NOL
+  elemen diam total >0,15dtk (>4-5 frame).
+- Maksimal 2 objek naratif tampil bersamaan (bukan kategori grid/data-viz).
+- Variasikan tempo, jangan 1 efek sama di semua elemen.
+- HINDARI: gradasi ungu-biru generik, card rounded+shadow abu2 generik (gaya dashboard AI),
+  EMOJI sbg ilustrasi (kalau perlu ikon, gambar SVG geometris sederhana sendiri).
+
+=== Contoh asli 1: Stage.jsx (wadah WAJIB dipakai) ===
+// Stage -- wadah semua scene: menjamin objek berada di atas zona subtitle + margin aman.
+import { ZONE } from "./motion.js";
+
+export const Stage = ({ width, height, children, gap = 0.025 }) => (
+  <div
+    data-stage=""
+    style={{
+      position: "absolute",
+      top: height * ZONE.stageTop,
+      height: height * (ZONE.stageBottom - ZONE.stageTop),
+      left: width * ZONE.side,
+      width: width * (1 - 2 * ZONE.side),
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: height * gap,
+    }}
+  >
+    {children}
+  </div>
+);
+
+=== Contoh asli 2: motion.js (primitif gerak WAJIB di-reuse) ===
+// Primitif gerak + zona layout bersama. Semua deterministik dari frame.
+import { interpolate, spring } from "remotion";
+
+// Zona (fraksi kanvas). Scene hanya boleh di STAGE; caption di bawahnya; ChapterBar di atasnya.
+export const ZONE = { stageTop: 0.11, stageBottom: 0.76, side: 0.06, captionTop: 0.785, captionBottom: 0.935 };
+
+export const CLAMP = { extrapolateLeft: "clamp", extrapolateRight: "clamp" };
+
+// Idle: elemen fokus tak pernah diam total setelah animasi masuk.
+export const idleY = (frame, height, seed = 0, amp = 0.006) => Math.sin(frame / 15 + seed * 1.7) * height * amp;
+export const idleScale = (frame, seed = 0, amp = 0.015) => 1 + Math.sin(frame / 13 + seed) * amp;
+
+export const popAt = (frame, at, fps, damping = 13) =>
+  frame < at ? 0 : spring({ frame: frame - at, fps, config: { damping } });
+export const fadeAt = (frame, at, dur = 8) => interpolate(frame, [at, at + dur], [0, 1], CLAMP);
+
+// Masuk = opacity + geser + skala (bukan fade polos).
+export const enterStyle = (frame, at, fps, dy = 28) => {
+  const p = popAt(frame, at, fps);
+  return { opacity: fadeAt(frame, at), transform: `translateY(${(1 - p) * dy}px) scale(${0.9 + 0.1 * p})` };
+};
+
+// Indeks item terakhir yang `at`-nya sudah lewat (-1 kalau belum ada).
+export const lastReached = (frame, items) => items.reduce((acc, it, i) => (frame >= (it.at || 0) ? i : acc), -1);
+
+=== Contoh asli 3: templates/BigStatement.jsx (contoh template lengkap, gaya+pola yg harus diikuti) ===
+// BigStatement -- pernyataan besar bertahap: 1 kicker kecil + beberapa baris teks tebal yang
+// muncul satu per satu mengikuti narasi. Untuk klaim utama, pertanyaan retoris, kesimpulan, CTA.
+// Generik: semua teks lewat `params`, semua warna lewat `palette`. Layout portrait-native
+// (font tiap baris menyusut otomatis supaya maks 2 baris, tanpa ukur DOM).
+//
+// Gerak: baris masuk = geser + skala + opacity (bukan fade polos); baris TERBARU disorot
+// (garis aksen kiri tergambar, napas skala, kilau menyapu); baris lama meredup halus; semua
+// baris tetap melayang pelan (idle). `strike` = garis coret tergambar di atas baris.
+//
+// params: { kicker?, lines:[{ text, at?, tone?: "text"|"hi"|"ok"|"bad", size?: "xl"|"l"|"m", strike? }], footnote? }
+//   at = frame lokal (default 10 + i*14)
+import { interpolate, useCurrentFrame, useVideoConfig } from "remotion";
+import { sansFont } from "../../ReproVideo.jsx";
+import { Stage } from "../Stage.jsx";
+import { CLAMP, idleY, idleScale, enterStyle } from "../motion.js";
+import { Footnote } from "./Text.jsx";
+
+const SIZES = { xl: 0.072, l: 0.054, m: 0.04 };
+const SWEEP_PERIOD = 96; // frame, ~3,2 dtk
+
+export const BigStatement = ({ width, height, params = {}, palette = {} }) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const { kicker, lines = [], footnote } = params;
+  const text = palette.text || "#FFFFFF";
+  const hi = palette.highlight || "#FACC15";
+  const ok = palette.ok || "#22C55E";
+  const bad = palette.bad || "#F97316";
+  const toneColor = { text, hi, ok, bad };
+
+  const starts = lines.map((l, i) => l.at ?? 10 + i * 14);
+  let active = -1;
+  starts.forEach((s, i) => {
+    if (frame >= s && (active < 0 || s >= starts[active])) active = i;
+  });
+  const sinceActive = active >= 0 ? frame - starts[active] : 0;
+  const dimAmount = active >= 0 ? interpolate(sinceActive, [0, 12], [0, 1], CLAMP) : 0;
+  const boxW = width * 0.84;
+
+  return (
+    <Stage width={width} height={height} gap={0.024}>
+      {kicker && (
+        <div
+          style={{
+            ...enterStyle(frame, 0, fps, 14),
+            transform: `translateY(${idleY(frame, height, 9, 0.004)}px)`,
+            color: hi,
+            fontFamily: sansFont,
+            fontWeight: 800,
+            fontSize: height * 0.026,
+            letterSpacing: "0.14em",
+            textTransform: "uppercase",
+            textAlign: "center",
+            opacity: interpolate(frame, [0, 10], [0, 1], CLAMP),
+          }}
+        >
+          {kicker}
+        </div>
+      )}
+      {lines.map((l, i) => {
+        const start = starts[i];
+        const isActive = i === active;
+        const base = height * (SIZES[l.size] || SIZES.l);
+        // Muat di maks 2 baris: perkiraan lebar huruf rata-rata 0,6 em.
+        const fit = ((boxW - width * 0.07) * 2 * 0.9) / (Math.max(1, l.text.length) * 0.62);
+        const fontSize = Math.max(height * 0.032, Math.min(base, fit));
+        const color = toneColor[l.tone] || text;
+        const dim = !isActive && frame >= start ? 1 - 0.4 * dimAmount : 1;
+        const on = isActive ? interpolate(frame - start, [0, 10], [0, 1], CLAMP) : 0;
+        const sweepP = isActive && frame - start > 16 ? ((frame - start - 16) % SWEEP_PERIOD) / SWEEP_PERIOD : -1;
+        const strikeP = l.strike ? interpolate(frame, [start + 12, start + 28], [0, 1], CLAMP) : 0;
+        const enter = enterStyle(frame, start, fps, 30);
+        return (
+          <div
+            key={i}
+            style={{
+              position: "relative",
+              maxWidth: boxW,
+              opacity: enter.opacity * dim,
+              transform: `${enter.transform} translateY(${idleY(frame, height, i + 1, 0.004)}px) scale(${1 + 0.03 * on * idleScale(frame, i, 0.5) - 0.015 * on})`,
+              paddingLeft: width * 0.03,
+              paddingRight: width * 0.03,
+              paddingTop: height * 0.006,
+              paddingBottom: height * 0.006,
+              borderLeft: `${Math.max(3, height * 0.006)}px solid ${isActive ? color : "transparent"}`,
+              color,
+              fontFamily: sansFont,
+              fontWeight: 800,
+              fontSize,
+              lineHeight: 1.14,
+              textAlign: "center",
+              textWrap: "balance",
+            }}
+          >
+            {l.text}
+            {l.strike && (
+              <div
+                style={{
+                  position: "absolute",
+                  left: "4%",
+                  right: "4%",
+                  top: "50%",
+                  height: Math.max(4, height * 0.006),
+                  background: bad,
+                  transform: `scaleX(${strikeP})`,
+                  transformOrigin: "left center",
+                }}
+              />
+            )}
+            {sweepP >= 0 && (
+              <div style={{ position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none" }}>
+                <div
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    bottom: 0,
+                    left: `${-35 + 150 * sweepP}%`,
+                    width: "28%",
+                    background: "linear-gradient(100deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.14) 50%, rgba(255,255,255,0) 100%)",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <Footnote height={height} color={text}>{footnote}</Footnote>
+    </Stage>
+  );
+};
+

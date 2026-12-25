@@ -1,0 +1,20 @@
+Buat file template baru bernama VariantGallery (export const VariantGallery).
+
+Konsep: 1 label "spesifikasi/prompt sumber" di atas, lalu beberapa KARTU VARIAN
+HASIL muncul satu-per-satu berjajar (masing2 cuma bentuk geometris sederhana +
+label teks pendek di bawahnya, BUKAN gambar asli) -- menekankan "1 permintaan
+menghasilkan beberapa variasi berbeda", bukan "memilih dari yg sudah ada".
+Kartu yg baru muncul disorot sesaat lalu idle bersama kartu lain (BUKAN memudar
+hilang -- di akhir, SEMUA kartu yg sudah muncul tetap terlihat berjajar).
+
+params:
+{
+  sourceLabel: string,          // label spesifikasi/prompt sumber
+  variants: [ { label: string, at?: number } ],  // tiap entri = 1 kartu varian
+  footnote: string?
+}
+
+Maks 2 kartu TAMPIL BERGANTIAN (satu per beberapa frame, bukan semua sekaligus)
+spt house-style, tapi SEMUA yg sudah muncul tetap kelihatan sampai akhir scene.
+Konteks rasa saja (JANGAN hardcode): 1 desain poster dibuat jadi beberapa versi
+untuk ras anjing berbeda (golden retriever, border collie, french bulldog).

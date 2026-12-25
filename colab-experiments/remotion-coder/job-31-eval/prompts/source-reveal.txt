@@ -1,0 +1,18 @@
+Buat file template baru bernama SourceReveal (export const SourceReveal).
+
+Konsep: 1 objek SUMBER sederhana (ikon kotak foto) berubah/transform jadi 1 objek HASIL
+yg lebih "mewah" (ikon kotak film/video dgn sedikit kilau), menekankan betapa besar lompatan
+dari sumber sederhana ke hasil akhir yg mengesankan. Bukan cuma morph diam -- butuh anticipation
+kecil lalu transform dgn pantulan (spring), baru mengendap jadi idle.
+
+params yg diterima komponen ini (SEMUA via params, JANGAN hardcode nilainya di kode):
+{
+  sourceLabel: string,   // label di bawah ikon sumber, mis. "1 foto"
+  resultLabel: string,   // label di bawah ikon hasil, mis. "hasil akhir"
+  transformAt: number,   // frame lokal mulai transform (default kalau kosong: 20)
+  note: string?          // 1 baris catatan kecil opsional di bawah, tampil setelah transform
+}
+
+Untuk konteks rasa saja (JANGAN taruh teks ini sbg string literal di kode -- harus lewat
+params di atas): video ini bicara soal hasil iklan AI yang ternyata cuma berawal dari 1 foto
+produk biasa.

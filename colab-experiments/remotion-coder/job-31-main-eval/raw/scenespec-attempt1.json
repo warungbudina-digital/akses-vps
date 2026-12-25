@@ -1,0 +1,142 @@
+{
+  "scenes": [
+    {
+      "from_frame": 60032,
+      "duration_frames": 14,
+      "template": "big-statement",
+      "params": {
+        "kicker": "Momen",
+        "lines": [
+          {
+            "text": "penentuan, mari kita coba langsung.",
+            "at": 0,
+            "tone": "hi"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 60114,
+      "duration_frames": 93,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "Foto ruangan kosong akan diunggah, lalu gaya mewah dipilih.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 60326,
+      "duration_frames": 111,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "Ruangannya jelas masih sama persis, namun dekorasinya membuat tampilannya jauh lebih menarik.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 60537,
+      "duration_frames": 80,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "seberapa mudahkah menghasilkan uang dari pembuatan aplikasi AI?",
+            "at": 0,
+            "tone": "hi"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 60707,
+      "duration_frames": 80,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "proses belajarnya, diperkirakan butuh waktu dua hingga tiga bulan.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 60926,
+      "duration_frames": 111,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "aplikasinya sendiri sangat cepat, seperti yang baru saja diperlihatkan.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 61132,
+      "duration_frames": 126,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "waktu adalah pengujian, memperbaiki berbagai kendala dengan menginstruksikan AI mengenai masalahnya, serta mencari pengguna nyata untuk aplikasi tersebut.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    },
+    {
+      "from_frame": 61370,
+      "duration_frames": 166,
+      "template": "segment-bar",
+      "params": {
+        "title": "Porsi kerja AI",
+        "segments": [
+          {
+            "label": "AI",
+            "weight": 70,
+            "at": 0,
+            "tone": "hi"
+          },
+          {
+            "label": "Pengembangan",
+            "weight": 30,
+            "at": 0,
+            "tone": "ok"
+          }
+        ],
+        "minShare": 30,
+        "cycle": true,
+        "footnote": "Bagian yang memakan waktu adalah pengujian, memperbaiki berbagai kendala dengan menginstruksikan AI mengenai masalahnya, serta mencari pengguna nyata untuk aplikasi tersebut."
+      }
+    },
+    {
+      "from_frame": 61619,
+      "duration_frames": 174,
+      "template": "big-statement",
+      "params": {
+        "lines": [
+          {
+            "text": "Sebanyak 30 persen sisanya adalah merumuskan gagasan yang memang diminati oleh pengguna, memastikan seluruh sistem berjalan dengan lancar serta memperkenalkan produk tersebut ke khalayak luas.",
+            "at": 0,
+            "tone": "text"
+          }
+        ]
+      }
+    }
+  ]
+}

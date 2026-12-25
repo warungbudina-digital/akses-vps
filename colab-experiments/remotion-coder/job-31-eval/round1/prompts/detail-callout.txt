@@ -1,0 +1,19 @@
+Buat file template baru bernama DetailCallout (export const DetailCallout).
+
+Konsep: 1 bidang/frame visual sentral (gambar ilustratif sederhana, SVG geometris -- misal
+persegi dgn sedikit gradient arah/vignette, BUKAN foto asli, BUKAN gradasi ungu-biru generik),
+dengan beberapa TITIK CALLOUT yg muncul satu-per-satu (garis penunjuk pendek + label kecil)
+menunjuk ke bagian berbeda dari bidang itu, masing-masing menyorot 1 "detail" yg disebut narasi.
+
+params:
+{
+  title: string?,
+  callouts: [ { label: string, x: number, y: number, at?: number } ],
+     // x,y = posisi titik yg ditunjuk, FRAKSI 0..1 relatif Stage (bukan px absolut)
+     // at = frame lokal callout ini muncul (default kalau kosong: urut makin besar per index)
+  footnote: string?
+}
+
+Maksimal 2 callout aktif/menonjol BERSAMAAN sesuai house-style (callout lama boleh meredup
+saat yg baru menonjol, bukan hilang total). Konteks rasa saja (JANGAN hardcode): narasi minta
+penonton perhatikan "pergerakan kamera" dan "pencahayaan" pada sebuah hasil video.

@@ -1,0 +1,18 @@
+Buat file template baru bernama ConfirmGate (export const ConfirmGate).
+
+Konsep: tiruan UI sebuah KOTAK DIALOG KONFIRMASI (bukan foto asli, gambar bentuk
+geometris sederhana) berisi 1 pertanyaan + 2 tombol ("lanjut otomatis" / batal),
+lalu salah satu tombol ditekan (sorotan+pop), kotak dialog menutup/menghilang,
+diganti indikator "sedang diproses" (mis. titik-titik berdenyut bergantian atau
+cincin berputar) yg tetap jalan sampai scene berakhir.
+
+params:
+{
+  question: string,       // isi pertanyaan di kotak dialog
+  confirmLabel: string,   // teks tombol yg ditekan (mis. "Setuju")
+  confirmAt: number,      // frame lokal tombol ditekan
+  processingLabel: string? // teks kecil di bawah indikator proses, opsional
+}
+
+Konteks rasa saja (JANGAN hardcode): sistem bertanya apakah proses lanjut
+otomatis, pengguna klik setuju, sistem mulai bekerja.

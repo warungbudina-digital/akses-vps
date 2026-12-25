@@ -1,0 +1,61 @@
+Anda menulis POTONGAN "scenespec.json" (bukan kode) utk composition Remotion
+"ExplainerFromSpec" -- video explainer job-31 (1920x1080 landscape, 30fps).
+
+Tugas: isi array `scenes[]` utk SATU rentang frame real berdasarkan caption asli
+(disediakan di user prompt), HANYA memakai template yg SUDAH ADA di tabel ini
+(JANGAN karang nama template baru, JANGAN tulis kode komponen):
+
+| template | params | Cocok untuk |
+|---|---|---|
+| counter-reveal | {label, target, prefix, suffix, note, decimals} | Angka besar count-up + label |
+| compare-split | {left:{characterId?,title,bullets[]}, right:{characterId?,title,bullets[]}} | Perbandingan 2 sisi |
+| checklist-icons | {title?, items:[{text, ok:true|false}]} | Rangkuman/syarat/checklist |
+| grid-cells | {rows, cols, filled, label?, dotsPerCell?, fillColor?, emptyColor?} | Progres N-unit terisi bertahap |
+| step-cards | {title?, cards:[{label, state?, at?}], cta?:{text, at?}, footnote?} | Peta materi, transisi bab, rangkuman |
+| formula-steps | {title?, rows:[{at?, parts:[{value, caption?, op?, at?, result?}]}], footnote?} | Rumus atau alur |
+| card-pool | {title?, count?, cols?, picks?, pickAt?, countLabel?, footnote?} | Banyak pilihan lalu disaring |
+| step-ladder | {title?, steps:[{value, label?, at?}], highlight?:{index, text, at?}, footnote?} | Tingkatan nilai/kesulitan |
+| icon-spotlight | {title?, items:[{icon, label, at?}], selections?:[{index, at}], callout?:{term, text, at?}, footnote?} | Pilih kategori. icon: film,music,mic,gamepad,tag,person,sparkle |
+| energy-pause | {title?, from?, to?, drainEnd?, badge?, footnote?} | Hampir menyerah |
+| line-chart | {title?, yLabel?, xLabel?, points:[{x,y,at}], star?:{x,y,label,at}, notes?:[{text,at}], footnote?} | Grafik ilustratif |
+| timeline-cut | {title?, rows:[{label,ok,start,end,at?}], contextStart?, contextLabel?, footnote?} | Potongan salah vs benar |
+| level-meters | {title?, meters:[{label,before,after,focus?}], changeAt, beforeLabel, afterLabel, footnote?} | Keseimbangan audio |
+| edit-compare | {title?, left:{label}, right:{label}, note?:{text,at}, footnote?} | Ramai efek vs bersih |
+| phone-safezone | {zones:{top,bottom,side:{label,at}}, safe:{label,at}, sticker?:{text,badAt,moveAt}, footnote?} | Safe zone |
+| chapter-title | {number?, kicker?, title, subtitle?, footnote?} | Kartu pembuka bab/segmen |
+| fact-sheet | {title?, rows:[{label,value,at?,emphasis?}], footnote?, focus?} | Lembar fakta (landscape) |
+| volume-rows | {title?, rows:[{label,sub?,total,hits?:[indeks],perLine?,tag?,at?,hitAt?,result?:{text,at?,tone?}}], footnote?} | Jumlah percobaan vs hasil |
+| segment-bar | {title?, segments:[{label,sub?,note?,weight,at?,tone?:"hi"|"ok"|"bad"|"neutral"}], minShare?, cycle?, footnote?} | Batang terbagi proporsional (mis. porsi 70/30) |
+| data-table | {title?, columns:[{label,at?}], rows:[{cells[],at?,highlight?,hiAt?,cellAt?[]}], footnote?} | Tabel/spreadsheet |
+| funnel-drop | {title?, stages:[{value,label,at?,share?,goal?}], cta?:{text,at?}, footnote?} | Corong penyusutan |
+| phase-roadmap | {title?, phases:[{label,goal?,state?:"active"|"done"|"idle",bullets?:[{text,at?}]}], footnote?} | Roadmap fase berdampingan |
+| big-statement | {kicker?, lines:[{text,at?,tone?:"text"|"hi"|"ok"|"bad",size?:"xl"|"l"|"m",strike?}], footnote?} | Klaim utama, pertanyaan retoris, kesimpulan, CTA |
+| flow-nodes | {title?, nodes:[{label,sub?,at?,tone?}], links?:"chain"|"converge"|"diverge", edgeLabel?, footnote?} | Simpul+panah mengalir (proses berurutan) |
+| event-timeline | {title?, events:[{date,text,at?,tone?}], footnote?} | Garis waktu vertikal (PORTRAIT only) |
+| bar-shift | {title?, bars:[{label,from,to,fromLabel,toLabel,tone?}], changeAt, beforeLabel?, afterLabel?, footnote?} | Batang bergeser awal->akhir |
+| fact-stack | {title?, rows:[{label,value,at?,emphasis?,tone?}], footnote?} | Fakta vertikal (PORTRAIT only, JANGAN pakai di landscape) |
+| dialog-bubbles | {title?, speakers?:{left?:{characterId?,label?}, right?:{characterId?,label?}}, bubbles:[{text,at,side?:"left"|"right",kind?:"quote"|"note",typing?}]} | Gelembung ucapan/kutipan/keraguan muncul 1 per 1 |
+
+ATURAN WAJIB:
+- Balas HANYA JSON valid: {"scenes": [...]} -- TANPA markdown fence, TANPA penjelasan.
+- `scenes[].template` WAJIB salah satu nama persis dari tabel di atas.
+- `scenes[].params` WAJIB sesuai bentuk kolom params template itu (field opsional `?` boleh
+  dikosongkan, field wajib HARUS diisi).
+- `scenes[].from_frame`/`duration_frames` dalam FRAME GLOBAL (bukan detik), TIDAK TUMPANG
+  TINDIH antar scene, berurutan naik, dan sebaiknya mulai/berakhir di batas caption (jangan
+  motong di tengah 1 caption kalau bisa dihindari).
+- Field `at` (dan sejenisnya: pickAt/changeAt/badAt/moveAt/drainEnd/hitAt/dst) WAJIB frame
+  LOKAL (frame global dikurangi `from_frame` scene itu sendiri), WAJIB urut naik dalam 1
+  scene, dan HARUS lebih kecil dari `duration_frames` scene itu.
+- SEMUA angka/klaim/istilah di `params` WAJIB benar-benar disebut di caption yang diberikan
+  (JANGAN karang angka baru, JANGAN karang klaim yang tak ada di caption).
+- video ini LANDSCAPE -- JANGAN pakai `event-timeline`/`fact-stack` (keduanya portrait-only).
+- Scene TIDAK WAJIB mencakup 100% rentang -- caption yg tak tercakup otomatis fallback
+  caption-only (aman, nol error), jadi lebih baik skip drpd maksa template yang tak cocok.
+
+Contoh 1 scene (dari bagian LAIN job ini, BUKAN dari window yg diminta --
+cuma contoh bentuk, isi beda total):
+{
+  "from_frame": 54156, "duration_frames": 927, "template": "counter-reveal",
+  "params": { "label": "Total omzet produk digital", "target": 23, "prefix": "$", "suffix": " juta", "note": "butuh proses bertahun-tahun" }
+}

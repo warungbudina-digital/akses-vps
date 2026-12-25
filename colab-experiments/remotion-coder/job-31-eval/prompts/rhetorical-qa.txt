@@ -1,0 +1,15 @@
+Buat file template baru bernama RhetoricalQA (export const RhetoricalQA).
+
+Konsep: 1 baris PERTANYAAN retoris muncul dulu (gaya miring/italic, agak meredup), lalu setelah
+jeda, 1 baris JAWABAN singkat & tegas muncul di bawahnya dgn penekanan visual lebih kuat
+(lebih besar/lebih terang/warna highlight) -- kesan "pertanyaan ragu -> jawaban percaya diri".
+
+params:
+{
+  question: string,
+  answer: string,
+  answerAt: number?   // frame lokal jawaban muncul (default kalau kosong: 24)
+}
+
+Konteks rasa saja (JANGAN hardcode): "mengapa pelaku usaha tidak membuat iklan sendiri? tentu
+saja mereka bisa."}
