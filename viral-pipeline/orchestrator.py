@@ -378,7 +378,7 @@ def build_reproduction(job, analysis, cpath=None, source_name=None):
             json.dump(analysis, f, ensure_ascii=False, indent=2)
     except Exception as e:
         log(f"  (build_reproduction: gagal tulis IR lokal, dilewati):", repr(e)[:150])
-        return None
+        return None, False
     # timeout dulu 60dtk (era ir_to_vn.py murni lokal, nol network). Sejak
     # rewrite_segments_gemini() ditambah (2026-12-05) -- beberapa panggilan
     # Gemini sekuensial + sleep(1.5) antar batch -- 60dtk ketat utk video
@@ -408,7 +408,7 @@ def build_reproduction(job, analysis, cpath=None, source_name=None):
     if r.returncode != 0:
         log(f"  (ir_to_vn.py gagal utk job {jid}, analisa TETAP tersimpan di DB, cuma bonus reproduksi dilewati):",
             (r.stderr or r.stdout or "").strip()[:250])
-        return None
+        return None, False
     # ringkasan rewrite Gemini (stdout ir_to_vn.py) dibuang begitu saja kalau
     # cuma dicek saat GAGAL -- padahal batch gagal-sebagian itu NORMAL (lihat
     # project_gemini_rewrite_caption.md) dan operator perlu tahu rasionya
@@ -421,7 +421,12 @@ def build_reproduction(job, analysis, cpath=None, source_name=None):
     for gemini_line in gemini_lines:
         log(f"  {gemini_line}")
     log(f"  reproduksi VN (story-script + blueprint) tersimpan: {outdir}/")
-    return outdir
+    # ✅2026-12-24: marker ir_to_vn.py (lihat translate_incomplete_path di
+    # situ) -- caller (main()) WAJIB cek ini SEBELUM trigger_auto_tts(),
+    # supaya job dgn terjemahan tak lengkap TAK diam² lanjut ke TTS/render
+    # (akar insiden job-35/36/37 "SEMUA SUKSES" palsu).
+    translate_incomplete = os.path.isfile(base + ".translate-incomplete.json")
+    return outdir, translate_incomplete
 
 def build_remotion_props(job, outdir):
     """(2026-11-29) Sibling build_reproduction() -- panggil ir_to_remotion.py
@@ -896,14 +901,28 @@ def main():
             werr = write_result(job, data)
             if werr:
                 log("  x write:", werr); fail_job(job, werr); cleanup(job["id"]); fail += 1; continue
-            outdir = build_reproduction(job, data["analysis"], cpath, source_name)   # best-effort, tak pernah gagalkan job
+            outdir, translate_incomplete = build_reproduction(job, data["analysis"], cpath, source_name)   # best-effort, tak pernah gagalkan job
             if outdir:
                 write_title_md(job, outdir)                      # best-effort, tak pernah gagalkan job
                 fetch_and_push_footage(job, outdir)              # best-effort, tak pernah gagalkan job
                 build_remotion_props(job, outdir)                # best-effort, SEBELUM push di bawah
                 build_remotion_handoff(job, outdir)              # best-effort, SEBELUM push di bawah
                 push_reproduction_template(job, outdir)          # best-effort, tak pernah gagalkan job
-                trigger_auto_tts(job, outdir)                    # best-effort, picu generate suara otomatis (15/12, permintaan user)
+                # ✅2026-12-24: GERBANG KERAS (bukan cuma log) -- kalau terjemahan
+                # blm lengkap (lihat build_reproduction()), auto-tts DIBLOKIR supaya
+                # job tak diam² lanjut ke narasi/render dgn konten campur bahasa
+                # (akar insiden job-35/36/37). Harus diperbaiki manual (job-<id>.srt)
+                # + TTS digenerate manual via inputsrt.html, BUKAN auto lagi.
+                if translate_incomplete:
+                    msg = (f"🛑 job-{job['id']}: terjemahan ke Indonesia TAK LENGKAP (ada kelompok "
+                           f"kalimat gagal diterjemahkan, cek reproductions/job-{job['id']}/job-{job['id']}.srt "
+                           f"+ stderr ir_to_vn.py) -- narasi OTOMATIS DILEWATI supaya nol render konten "
+                           f"campur bahasa tanpa sadar. Perbaiki .srt manual, baru generate TTS manual "
+                           f"via inputsrt.html.")
+                    log(f"  x auto-tts {job['id']}: DIBLOKIR -- terjemahan tak lengkap, lihat notify.")
+                    notify(msg)
+                else:
+                    trigger_auto_tts(job, outdir)                # best-effort, picu generate suara otomatis (15/12, permintaan user)
             split_and_push_raw(job, relpath, title)              # best-effort, tak pernah gagalkan job
             cleanup(job["id"])
             ok += 1

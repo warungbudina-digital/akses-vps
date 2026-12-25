@@ -676,14 +676,38 @@ def main():
     # (CLIP re-grab-frame+encode bukan gratis).
     orig_overlap = {i: " ".join(_subs_in_range(segs, s.get("start", 0) or 0, s.get("end", 0) or 0))
                     for i, s in enumerate(scenes)} if a.rescore_video_path else {}
+    # ✅2026-12-24 (permintaan user, insiden job-35/36/37 -- lihat
+    # project_narration_timing_gate_incident.md): kelompok gagal terjemahan
+    # SEBELUMNYA cuma stderr+Telegram yg ternyata tak ada yg pantau -- job
+    # lanjut diam² ke TTS/render dgn konten CAMPUR bahasa. Marker file ini
+    # dibaca orchestrator.py::build_reproduction() utk MEMBLOKIR
+    # trigger_auto_tts() (bukan cuma log) kalau translate tak lengkap.
+    # Ditulis/dihapus TIAP RUN (idempotent) -- supaya re-run stlh .srt
+    # diperbaiki manual otomatis bersihkan flag lama, nol tersangkut selamanya.
+    translate_incomplete_path = base + ".translate-incomplete.json"
     if segs and not a.no_gemini_rewrite:
         n_ok, n_asli, n_failed = rewrite_segments_gemini(segs, target_lang=a.translate_to, source_name=a.source_name)
         if n_ok or n_asli:
             suffix = f" (+ terjemahan ke '{a.translate_to}')" if a.translate_to else ""
             print(f"gemini rewrite: {n_ok} segmen ditulis ulang{suffix}, {n_asli} tetap teks asli "
                   f"(cek stderr kalau ada kelompok gagal)")
-        if a.translate_to and n_failed:
-            print(f"gemini rewrite: PERINGATAN {n_failed} kelompok gagal diterjemahkan -- cek stderr.")
+        # Gerbang pakai n_asli (BUKAN n_failed) -- n_failed==0 BUKAN jaminan
+        # semua tertranslate: kalau load_key() sendiri raise (mis. Vertex OAuth
+        # gagal total: SA file hilang/openssl absen/network mati), rewrite_
+        # segments_gemini() balikkan (0, len(idx), 0) -- n_asli=SEMUA segmen,
+        # n_failed=0 krn gagalnya SEBELUM loop batch sempat jalan. Gate thd
+        # n_failed doang bakal LOLOS kasus "100% Inggris" ini diam-diam --
+        # PERSIS kelas bug yg mau ditutup gerbang ini.
+        if a.translate_to and n_asli:
+            print(f"gemini rewrite: PERINGATAN {n_asli} segmen ({n_failed} kelompok gagal) TETAP bahasa "
+                  f"asli, BUKAN '{a.translate_to}' -- cek stderr.")
+            with open(translate_incomplete_path, "w", encoding="utf-8") as f:
+                json.dump({"target_lang": a.translate_to, "failed_groups": n_failed,
+                           "segments_untranslated": n_asli, "group_size": GEMINI_GROUP_SIZE,
+                           "written": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                          f, ensure_ascii=False, indent=2)
+        elif os.path.isfile(translate_incomplete_path):
+            os.remove(translate_incomplete_path)
 
         # rescore CLIP thd subtitle SUDAH-ditulis-ulang -- highlighted_word
         # analyzer dihitung thd transkrip whisper SEBELUM rewrite ini, jadi
