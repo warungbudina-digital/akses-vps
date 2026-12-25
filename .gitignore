@@ -75,12 +75,16 @@ backup/.venv-hf/
 # backup/remotion-gha-test: repo git TERPISAH (remote sendiri, sudah live
 # terpush) -- biarkan independen, jangan di-gitlink ke sini.
 backup/remotion-gha-test/
-# nginx/dashboards/ig-media/vn-export-test.mp4: artefak uji coba (20MB),
-# bukan source.
-nginx/dashboards/ig-media/vn-export-test.mp4
-# nginx/dashboards/ig-media/job-10-reel.mp4: video staged utk publish IG/
-# TikTok (484MB), bukan source.
-nginx/dashboards/ig-media/job-10-reel.mp4
+# nginx/dashboards/ig-media/*.mp4: video staged/diuji utk publish IG/TikTok
+# (ratusan MB per file, berganti nama tiap job: vn-export-test.mp4,
+# job-10-reel.mp4, clipper-gogobud-direct__job-N_vnfinal-*.mp4, dst) --
+# bukan source, digeneralisasi 2026-12-25 drpd daftar nama satu-satu (pola
+# nama terus berubah, dulu cuma 2 file literal ketinggalan file baru).
+nginx/dashboards/ig-media/*.mp4
+# viral-pipeline/premiere-stage/: staging video siap-publish Clipper gogobud
+# (ratusan MB, lihat project_clipper_gogobud_branding.md) -- data runtime,
+# bukan source, pola sama reproductions//sfx-cache//tts-cache/ di atas.
+viral-pipeline/premiere-stage/
 
 # Go
 *.exe
