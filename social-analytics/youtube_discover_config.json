@@ -1,0 +1,23 @@
+{
+  "trending": [
+    {"region": "ID", "category": "28", "max_results": 15},
+    {"region": "US", "category": "28", "max_results": 15}
+  ],
+  "search_queries": [
+    "AI tools 2026",
+    "ChatGPT tips",
+    "AI automation"
+  ],
+  "search_max_results": 10,
+  "search_published_after_hours": 48,
+  "scoring": {
+    "niche_keywords": ["ai", "a.i.", "chatgpt", "claude", "gemini", "gpt", "llm",
+      "automation", "otomasi", "prompt", "machine learning", "artificial intelligence",
+      "kecerdasan buatan", "openai", "anthropic", "copilot", "midjourney"],
+    "weights": {"relevance": 0.5, "engagement": 0.25, "velocity": 0.25},
+    "min_score": 2.5,
+    "velocity_buckets": [100, 1000, 10000, 100000],
+    "engagement_buckets": [0.005, 0.01, 0.02, 0.04],
+    "relevance_buckets": [0, 1, 2, 3]
+  }
+}
