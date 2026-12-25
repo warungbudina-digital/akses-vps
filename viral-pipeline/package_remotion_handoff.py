@@ -257,6 +257,15 @@ TERPISAH dengan data sendiri -- JANGAN campur dengan scene-spec video utama:
 - **Disarankan KERAS** reuse `palette`/`characters[]` dari `job-data/job-{job_id}.scenespec.json`
   video utama (§8) kalau sudah ada -- short ini potongan dari video yang
   SAMA, konsistensi visual penting, bukan video berdiri sendiri.
+- **`broll` TIDAK ikut ter-reuse.** `job-data/job-{job_id}.broll.json` (lihat §9,
+  kalau ada) itu PUNYA video utama -- `from_frame`/`duration_frames`-nya dihitung
+  thd `total_frames` video utama, BUKAN thd `total_frames` short ini (jauh lebih
+  kecil). JANGAN disalin mentah ke scenespec short: endpoint render akan MENOLAK
+  ("broll[i] rentang frame melampaui total_frames"). Short ini TAK PUNYA file
+  broll sendiri -- kalau mau tetap pakai foto/video yang sama sbg latar, kamu
+  HARUS tulis ulang `from_frame`/`duration_frames`-nya supaya pas di dalam
+  0..total_frames short. Kalau tak yakin, paling aman BUANG field `"broll"`
+  sepenuhnya dari scenespec short ini (field itu OPSIONAL, lihat §1).
 
 ### Yang DIMINTA untuk short job ini
 {short_ask_text}
