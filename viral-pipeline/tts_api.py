@@ -147,6 +147,26 @@ def log(*a):
     print("[tts_api]", *a, file=sys.stderr, flush=True)
 
 
+TELEGRAM_SCRIPT = os.path.expanduser("~/akses-vps/backup/send-telegram.sh")
+
+
+def notify(msg):
+    # (2026-12-26, akar insiden job-41/42: _run_generate() jalan di daemon
+    # thread, dulu kegagalannya -- mis. chunk TTS timeout abis retry -- cuma
+    # nyangkut diam2 di status.json lokal, nol alert ke mana pun, beda dari
+    # orchestrator.py/narration_realign.py yg sudah dapat notify() di insiden
+    # 23-24/12. Pola SAMA PERSIS notify() orchestrator.py -- best-effort, TAK
+    # PERNAH boleh gagalkan generate TTS kalau Telegram/jaringan bermasalah.
+    try:
+        r = subprocess.run([TELEGRAM_SCRIPT, msg], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0:
+            log("  notify Telegram terkirim.")
+        else:
+            log("  (notify Telegram gagal, rc=%s):" % r.returncode, (r.stderr or r.stdout or "").strip()[:150])
+    except Exception as e:
+        log("  (notify Telegram gagal, exception):", repr(e)[:150])
+
+
 def load_token():
     try:
         with open(TOKEN_FILE) as f:
@@ -549,6 +569,7 @@ def _run_generate(nid, text, model_id, voice_name):
         status.update(state="error", error_stage=stage, message=message)
         _write_status(nid, status)
         log(f"[{jid}] ERROR @ {stage}: {message}")
+        notify(f"⚠️ TTS {jid} gagal @ {stage}: {message}"[:300])
 
     provider = _resolve_provider(model_id)
     try:
@@ -707,6 +728,7 @@ def _push_to_rn7(nid, status):
         status.update(state="error", error_stage="pushing_rn7", message=f"adb push gagal (rc={rc}): {msg}")
         _write_status(nid, status)
         log(f"[{jid}] ERROR push: {msg}")
+        notify(f"⚠️ TTS {jid} gagal push RN7 (rc={rc}): {msg}"[:300])
         return
 
     rc2, out2 = prf.adb(RN7_CONTAINER, ["-s", udid, "shell", "stat", "-c", "%s", dest], timeout=30)
@@ -718,6 +740,8 @@ def _push_to_rn7(nid, status):
                                f"file korup di RN7 sudah dihapus. Klik Retry.")
         _write_status(nid, status)
         log(f"[{jid}] ERROR verifikasi ukuran: remote={remote_size} lokal={local_size}")
+        notify(f"⚠️ TTS {jid} gagal verifikasi push RN7: remote {remote_size} byte != lokal {local_size} byte, "
+               f"file korup sudah dihapus. Klik Retry.")
         return
 
     status.update(state="done", rn7_path=dest,
