@@ -404,11 +404,17 @@ def main():
         mp3_dur_sec = float((dur_probe.stdout or "0").strip())
     except ValueError:
         mp3_dur_sec = 0.0
-    # total_frames HARUS >= durasi mp3 asli (ffprobe), bukan cuma akhir ucapan
-    # terakhir menurut ASR -- selisihnya (silence/padding ekor TTS) kalau
-    # diabaikan bikin total_frames < durasi mp3 sungguhan, lolos di sini tapi
-    # ditolak gate 409 render_api (job-37: ASR end 41.0dtk vs mp3 41.664dtk).
-    duration_sec = max(asr_end_sec, mp3_dur_sec)
+    # ✅2026-12-26 (insiden job-41): durasi mp3 (ffprobe) = ground truth, BUKAN
+    # max(asr_end, mp3_dur) -- itu fix 23/12 (job-37: ASR end 41.0dtk < mp3
+    # 41.664dtk, max() dipasang biar total_frames tak < durasi mp3 asli) TAPI
+    # overshoot KE ARAH SEBALIKNYA jg nyata (job-41: ASR end 765.667dtk > mp3
+    # 765.120dtk, whisper timestamp segmen terakhir overshoot ~0,5dtk lewat
+    # akhir audio sungguhan) -- max() lolos di sini malah MELEBIHKAN
+    # total_frames drpd mp3 asli, jadi berselisih >0,5dtk thd gate 409 &
+    # _timing_mismatch(), ZIP nyangkut DRAFT selamanya walau narasi sudah ada.
+    # mp3_dur_sec (ffprobe, akurat) SELALU menang kalau terbaca -- asr_end_sec
+    # cuma fallback kalau ffprobe gagal total (mp3_dur_sec==0.0).
+    duration_sec = mp3_dur_sec if mp3_dur_sec > 0 else asr_end_sec
     total_frames_new = max(1, to_frame(duration_sec))
     for c in captions:  # clamp jaga2 rounding ASR end > durasi audio
         if c["from_frame"] >= total_frames_new:
