@@ -67,7 +67,7 @@ ENCODED_PAYLOAD_LIMIT = 60_000       # karakter, margin aman dr batas workflow_d
 DISK_FLOOR_MB = 1024                 # host cuma ~6GB bebas -- lebih ketat dr manual_fetch_api (700MB)
 DISPATCH_FIND_TIMEOUT_SEC = 90        # tunggu run muncul di gh run list
 RUN_POLL_INTERVAL_SEC = 10
-RENDER_POLL_TIMEOUT_SEC = 170 * 60    # > timeout-minutes workflow (150) + buffer antre
+RENDER_POLL_TIMEOUT_SEC = 260 * 60    # > timeout-minutes workflow render-repro.yml (240, naik dr 150 25/12) + buffer antre
 
 REQUIRED_PROPS_FIELDS = ("fps", "width", "height", "total_frames", "captions", "phases")
 
